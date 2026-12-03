@@ -1130,10 +1130,11 @@ jobs:
           echo "VCPKG_ROOT=$HOME/.yy_rustdesk_env/vcpkg" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           test -x "$HOME/.yy_rustdesk_env/vcpkg/vcpkg" && echo "vcpkg 就绪" || echo "WARN: vcpkg 不存在（缓存未命中）"
-          # 缓存里的 Flutter SDK 由 prepare job 以另一个 UID 创建，容器内 git 判为
-          # dubious ownership → flutter --version 返回 0.0.0-unknown → pub get 报
-          # "sqflite requires Flutter SDK >=3.3.0, version solving failed"
-          git config --global --add safe.directory "$HOME/.yy_rustdesk_env/flutter"
+          # 缓存里的 Flutter SDK 与 flutter-action 装到 RUNNER_TEMP 的副本，所有者都是
+          # 另一个 UID，容器内 git 判为 dubious ownership → flutter --version 返回
+          # 0.0.0-unknown → pub get 报 "sqflite requires Flutter SDK >=3.3.0"。
+          # 路径随版本号变化（/__t/flutter/stable-3.24.5-x64/flutter），用通配一次覆盖。
+          git config --global --add safe.directory '*'
 
       - name: Resolve credentials（变体脚本取值；标准版用 Secrets）
         run: |
@@ -1163,6 +1164,11 @@ jobs:
           # 注意不能在 env 里写 matrix.variant == 'yy_light' && secrets... || ''：
           # env 优先级高于 GITHUB_ENV，变体会被空串覆盖 → 退回脚本兜底的官方服务器。
           YY_APP_NAME: ${{ matrix.app_name }}
+          # 环境里 CC 被注入成 clang，但容器只装了 libclang-14-dev（bindgen 用），
+          # 没有 clang 可执行文件 → flutter build linux 的 CMake 报
+          # "Could not find compiler set in environment variable CC: clang"
+          CC: gcc-12
+          CXX: g++-12
           # MQTT / terminal-url / secret-key 不传：脚本默认值与 APK 正式版一致
           # (服务器地址 / MQTT 用户 / 终端上报地址，见私有仓脚本默认值)
           # 显式传空会覆盖脚本默认值，导致产物无上报配置
@@ -1651,6 +1657,9 @@ jobs:
           echo "VCPKG_ROOT=$HOME/.yy_rustdesk_env/vcpkg" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           test -x "$HOME/.yy_rustdesk_env/vcpkg/vcpkg" && echo "vcpkg 就绪" || echo "WARN: vcpkg 不存在（缓存未命中）"
+          # flutter-action 把 SDK 装到 $RUNNER_TEMP（/__t/flutter/stable-x.y.z-x64/flutter），
+          # 所有者非容器 UID，git 判为 dubious ownership，flutter 命令直接报错（exit 101）
+          git config --global --add safe.directory '*'
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.96.0
@@ -1698,6 +1707,9 @@ jobs:
         env:
           # 凭据由上面 Resolve step 写入 GITHUB_ENV，这里不重复注入
           YY_APP_NAME: ${{ matrix.app_name }}
+          # 环境里的 CC=clang 指向不存在的编译器，cc crate 会拿它去链接 → 显式钉回 gcc
+          CC: gcc-11
+          CXX: g++-11
 
       - name: Verify GLIBC baseline (control)
         # 旧版读 target/release/librustdesk.so（真实产物是 liblibrustdesk.so），
@@ -1723,6 +1735,9 @@ jobs:
         env:
           # 22.04 默认 gcc-11，路径 11（原来是 24.04 的 12）
           LIBRARY_PATH: /usr/lib/gcc/x86_64-linux-gnu/11
+          # 同上：环境里的 CC=clang 指向不存在的编译器，显式钉回 gcc
+          CC: gcc-11
+          CXX: g++-11
 
       - name: Download appimagetool
         run: |
