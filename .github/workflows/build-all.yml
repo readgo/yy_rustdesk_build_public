@@ -2104,6 +2104,10 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
+          # 只拉真正要发布的产物。src-<ver>（加密源码包）与 diagnostic-<runid>
+          # （构建诊断日志）不是发布物：前者会被命名门禁判为不合规，
+          # 后者含构建日志，不该进 Release
+          pattern: 'yy-*'
           path: dist
           merge-multiple: true
 
@@ -2119,6 +2123,8 @@ jobs:
           for f in dist/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
+            # 兜底：源码包 / 诊断包不是发布物（正常已在 download 阶段按 pattern 过滤掉）
+            case "$n" in src-*|src.tar.gz.enc|diagnostic-*) continue ;; esac
             if ! printf '%s' "$n" | grep -Eq "$RE"; then
               echo "ERROR: 产物名不合规: $n"
               BAD=1
