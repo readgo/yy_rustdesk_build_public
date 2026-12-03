@@ -628,7 +628,11 @@ jobs:
           # 绝不静默退回官方服务器（那会表现为「目标设备不在线」）。
           [ -n "$LIGHT_SERVER" ] || { echo "ERROR: YY_SERVER_URL secret 未配置"; exit 1; }
           [ -n "$LIGHT_KEY" ] || { echo "ERROR: YY_KEY secret 未配置"; exit 1; }
-          MATRIX='[{"variant":"yy_light","app_name":"yy_light","artifact":"yy-desk","sfx":"","job_name_linux":"yy-desk-linux","job_name_windows":"yy-desk-windows","server_url":"'"$LIGHT_SERVER"'","key":"'"$LIGHT_KEY"'","script":"build_light_pc_flutter.sh"}]'
+          # matrix 里绝不能出现 secret 值：GitHub 会扫描 job output，
+          # 命中即整条 output 作废（warning: Skip output 'light_matrix' since it may contain secret），
+          # 下游 fromJSON(空) = 空矩阵 = 4 个 PC 构建 job 根本不创建。
+          # 凭据一律由 build job 就近取（标准版 secrets / 变体脚本 export）。
+          MATRIX='[{"variant":"yy_light","app_name":"yy_light","artifact":"yy-desk","sfx":"","job_name_linux":"yy-desk-linux","job_name_windows":"yy-desk-windows","script":"build_light_pc_flutter.sh"}]'
           VERSION_SCRIPTS=""
           for f in build_light_pc_*.sh; do
             case "$(basename "$f")" in
@@ -654,14 +658,16 @@ jobs:
             # 变体段必须紧跟平台（家族-平台-变体-架构），否则 is_self_update_item
             # 的 `yy-desk-{plat}-` 前缀判定不命中，OTA 会走 other-app 分支。
             SFX="-${VARIANT}"
-            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-desk-linux-$VARIANT','job_name_windows':'yy-desk-windows-$VARIANT','server_url':'$SERVER','key':'$KEY','script':'$f'}); print(json.dumps(extra))")
+            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-desk-linux-$VARIANT','job_name_windows':'yy-desk-windows-$VARIANT','script':'$f'}); print(json.dumps(extra))")
           done
           MATRIX=$(echo "$MATRIX" | python3 -c "import json,sys; m=json.load(sys.stdin); m.extend(json.loads('''$EXTRA''')); print(json.dumps(m))")
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           # Windows 侧变体 = 全部变体（yy_light / yutomat 均有三平台对应版本）
-          echo "windows_variants=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "生成矩阵: $MATRIX"
+          {
+            echo "matrix=$MATRIX"
+            echo "windows_variants=$MATRIX"
+          } >> "$GITHUB_OUTPUT"
+          # 只打印变体名，永远不要 echo 整条 JSON（里面有变体脚本 export 的服务器地址与 key）
+          echo "生成矩阵: $(echo "$MATRIX" | python3 -c "import json,sys; print(', '.join(m['variant'] for m in json.load(sys.stdin)))")"
   setup-control-matrix:
     name: Generate control build matrix
     needs: [guard, bump-version]
@@ -698,7 +704,7 @@ jobs:
           # 同 light：不设兜底，缺 secret 直接失败
           [ -n "$CONTROL_SERVER" ] || { echo "ERROR: YY_SERVER_URL secret 未配置"; exit 1; }
           [ -n "$CONTROL_KEY" ] || { echo "ERROR: YY_KEY secret 未配置"; exit 1; }
-          MATRIX='[{"variant":"yy_control","app_name":"yy_control","artifact":"yy-control","sfx":"","job_name_linux":"yy-control-linux","job_name_windows":"yy-control-windows","server_url":"'"$CONTROL_SERVER"'","key":"'"$CONTROL_KEY"'"}]'
+          MATRIX='[{"variant":"yy_control","app_name":"yy_control","artifact":"yy-control","sfx":"","job_name_linux":"yy-control-linux","job_name_windows":"yy-control-windows","script":"build_control_flutter.sh"}]'
           # 扫描版本脚本（排除 build_control_flutter.sh 构建模板）
           VERSION_SCRIPTS=""
           for f in build_control_*.sh; do
@@ -725,12 +731,12 @@ jobs:
             ARTIFACT="yy-control"
             # 同 light：变体段紧跟平台，家族名固定 yy-control
             SFX="-${VARIANT}"
-            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-control-linux-$VARIANT','job_name_windows':'yy-control-windows-$VARIANT','server_url':'$SERVER','key':'$KEY'}); print(json.dumps(extra))")
+            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-control-linux-$VARIANT','job_name_windows':'yy-control-windows-$VARIANT','script':'$f'}); print(json.dumps(extra))")
           done
           # 合并标准版 + 版本
           MATRIX=$(echo "$MATRIX" | python3 -c "import json,sys; m=json.load(sys.stdin); m.extend(json.loads('''$EXTRA''')); print(json.dumps(m))")
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "生成矩阵: $MATRIX"
+          echo "生成矩阵: $(echo "$MATRIX" | python3 -c "import json,sys; print(', '.join(m['variant'] for m in json.load(sys.stdin)))")"
 
   # ============================================================
   # Linux — AppImage
@@ -1125,14 +1131,33 @@ jobs:
           echo "LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           test -x "$HOME/.yy_rustdesk_env/vcpkg/vcpkg" && echo "vcpkg 就绪" || echo "WARN: vcpkg 不存在（缓存未命中）"
 
+      - name: Resolve credentials（变体脚本取值；标准版用 Secrets）
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.variant }}" = "yy_light" ]; then
+            [ -n "${{ secrets.YY_SERVER_URL }}" ] && [ -n "${{ secrets.YY_KEY }}" ] \
+              || { echo "ERROR: YY_SERVER_URL / YY_KEY secret 未配置"; exit 1; }
+            echo "标准版凭据来自 Secrets"
+          else
+            # 变体脚本被 source 时只 export 参数、不触发构建（脚本内有 BASH_SOURCE 判断）
+            unset YY_SERVER_URL YY_KEY
+            . "./${{ matrix.script }}"
+            [ -n "${YY_SERVER_URL:-}" ] && [ -n "${YY_KEY:-}" ] \
+              || { echo "ERROR: ${{ matrix.script }} 未导出 YY_SERVER_URL / YY_KEY"; exit 1; }
+            echo "YY_SERVER_URL=$YY_SERVER_URL" >> "$GITHUB_ENV"
+            echo "YY_KEY=$YY_KEY" >> "$GITHUB_ENV"
+            echo "变体凭据来自 ${{ matrix.script }}"
+          fi
+
       - name: Build (build_light_pc_flutter.sh 自包含环境)
         run: |
           # 完全复用本机构建脚本：自动检测并安装所有依赖
           # (系统包 sudo apt / Rust rustup / vcpkg+依赖 / Flutter SDK)
           bash build_light_pc_flutter.sh
         env:
-          YY_SERVER_URL: ${{ matrix.server_url }}
-          YY_KEY: ${{ matrix.key }}
+          # 凭据由上面 Resolve step 写入 GITHUB_ENV。
+          # 注意不能在 env 里写 matrix.variant == 'yy_light' && secrets... || ''：
+          # env 优先级高于 GITHUB_ENV，变体会被空串覆盖 → 退回脚本兜底的官方服务器。
           YY_APP_NAME: ${{ matrix.app_name }}
           # MQTT / terminal-url / secret-key 不传：脚本默认值与 APK 正式版一致
           # (服务器地址 / MQTT 用户 / 终端上报地址，见私有仓脚本默认值)
@@ -1401,9 +1426,9 @@ jobs:
             if ($v.variant -ne $THIS) { continue }
             Write-Host "============================================================"
             Write-Host "===== 构建 $($v.variant)（artifact=$($v.artifact)）====="
-            $env:YY_SERVER_URL = $v.server_url
-            $env:YY_KEY = $v.key
             $env:YY_APP_NAME = $v.app_name
+            # YY_SERVER_URL / YY_KEY 不在 matrix 里带（public 仓 + job output 不能含 secret），
+            # 一律由下面的脚本解析得到；标准版再用 Secrets 覆盖
             # 从对应版本的脚本读取默认值（单一配置源，与原 Build Rust CDYLIB 逻辑一致）：
             # 版本脚本覆盖值 > 基脚本默认值
             $scriptFile = $v.script
@@ -1435,6 +1460,17 @@ jobs:
               }
             }
             if (-not $cfgOk) { $failed += "$($v.variant):config"; continue }
+            # 标准版：脚本兜底值是官方服务器，正式产物必须用 Secrets（与 Linux 侧一致）；
+            # 变体：脚本里 export 的就是该变体自己的服务器，直接用
+            if ($v.variant -eq 'yy_light') {
+              $env:YY_SERVER_URL = "${{ secrets.YY_SERVER_URL }}"
+              $env:YY_KEY = "${{ secrets.YY_KEY }}"
+              if (-not $env:YY_SERVER_URL -or -not $env:YY_KEY) {
+                Write-Error "YY_SERVER_URL / YY_KEY secret 未配置"
+                $failed += "$($v.variant):secret"; continue
+              }
+              Write-Host "标准版凭据来自 Secrets"
+            }
             $env:PC_LIGHT_VERSION = "${{ needs.bump-version.outputs.version }}"
             # unix-file-copy-paste 是 unix-only，Windows 不启用（否则引入 unix 代码导致编译失败）
             # D 盘仅约 14GB 临时盘，Rust target(GB 级) 会撑爆 → 输出到 C 盘
@@ -1632,13 +1668,31 @@ jobs:
       - name: Enable Linux desktop
         run: flutter config --enable-linux-desktop
 
+      - name: Resolve credentials（变体脚本取值；标准版用 Secrets）
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.variant }}" = "yy_control" ]; then
+            [ -n "${{ secrets.YY_SERVER_URL }}" ] && [ -n "${{ secrets.YY_KEY }}" ] \
+              || { echo "ERROR: YY_SERVER_URL / YY_KEY secret 未配置"; exit 1; }
+            echo "YY_SERVER_URL=${{ secrets.YY_SERVER_URL }}" >> "$GITHUB_ENV"
+            echo "YY_KEY=${{ secrets.YY_KEY }}" >> "$GITHUB_ENV"
+            echo "标准版凭据来自 Secrets"
+          else
+            unset YY_SERVER_URL YY_KEY
+            . "./${{ matrix.script }}"
+            [ -n "${YY_SERVER_URL:-}" ] && [ -n "${YY_KEY:-}" ] \
+              || { echo "ERROR: ${{ matrix.script }} 未导出 YY_SERVER_URL / YY_KEY"; exit 1; }
+            echo "YY_SERVER_URL=$YY_SERVER_URL" >> "$GITHUB_ENV"
+            echo "YY_KEY=$YY_KEY" >> "$GITHUB_ENV"
+            echo "变体凭据来自 ${{ matrix.script }}"
+          fi
+
       - name: Build Rust CDYLIB
         run: |
           cargo build --lib --release \
             --features flutter,yy_control,unix-file-copy-paste,hwcodec
         env:
-          YY_SERVER_URL: ${{ matrix.server_url }}
-          YY_KEY: ${{ matrix.key }}
+          # 凭据由上面 Resolve step 写入 GITHUB_ENV，这里不重复注入
           YY_APP_NAME: ${{ matrix.app_name }}
 
       - name: Verify GLIBC baseline (control)
@@ -1869,6 +1923,27 @@ jobs:
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
           echo "PKG_CONFIG_ALLOW_CROSS=1" >> $env:GITHUB_ENV
 
+      - name: Resolve credentials（变体脚本取值；标准版用 Secrets）
+        shell: pwsh
+        run: |
+          if ('${{ matrix.variant }}' -eq 'yy_control') {
+            $server = "${{ secrets.YY_SERVER_URL }}"
+            $key    = "${{ secrets.YY_KEY }}"
+            if (-not $server -or -not $key) { throw "YY_SERVER_URL / YY_KEY secret 未配置" }
+            Write-Host "标准版凭据来自 Secrets"
+          } else {
+            $f = '${{ matrix.script }}'
+            if (-not (Test-Path $f)) { throw "缺少变体脚本 $f" }
+            $s = Get-Content $f -Raw
+            $server = ([regex]::Match($s, 'export YY_SERVER_URL="([^"]*)"')).Groups[1].Value
+            $key    = ([regex]::Match($s, 'export YY_KEY="([^"]*)"')).Groups[1].Value
+            if (-not $server -or -not $key) { throw "$f 未导出 YY_SERVER_URL / YY_KEY" }
+            Write-Host "变体凭据来自 $f"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_SERVER_URL=$server" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_KEY=$key" -Encoding utf8
+          Write-Host "凭据就绪（key $($key.Length) chars）"
+
       - name: Build Rust CDYLIB
         run: |
           # D 盘仅约 14GB 临时盘，Rust target(GB 级) 会撑爆 → 输出到 C 盘
@@ -1889,8 +1964,7 @@ jobs:
             exit 1
           }
         env:
-          YY_SERVER_URL: ${{ matrix.server_url }}
-          YY_KEY: ${{ matrix.key }}
+          # 凭据由上面 Resolve step 写入 GITHUB_ENV，这里不重复注入
           YY_APP_NAME: ${{ matrix.app_name }}
 
       - name: Redirect flutter build to C:（D 盘仅 14GB，避免 INSTALL 写满报 MSB3073）
