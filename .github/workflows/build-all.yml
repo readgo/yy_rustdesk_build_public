@@ -1,0 +1,2082 @@
+name: Build All
+
+# 触发源 = 发布仓 main 的 push（发布脚本 commit VERSION + 打 vX tag + 一次 push）。
+# 缓存作用域因此固定为 main，跨版本共享 —— 这是"每版独立 tag + 缓存长期命中"唯一能同时成立的组合。
+# 依据：GitHub 缓存规则明确写着「不同 tag 名之间互不可见」，只有 main / 当前分支可见。
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 同一分支连推两个发布提交时，让新 run 取消旧 run，避免两个 job 同时向同一个
+# cache key 写入（"Unable to reserve cache, another job may be creating this cache"）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  # ── 幂等闸门：只有带版本 tag 且尚未发布过的提交才构建 ──
+  # 普通代码提交推 main 也会触发 workflow，但这里判 false，下游全部级联跳过。
+  guard:
+    name: Guard
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # 必须：否则本地没有 tag，git describe 取不到
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 手动触发一律构建，版本取 VERSION 文件（不 +1，用于重跑同一版本）
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V=$(tr -d ' \n' < VERSION)
+            echo "手动触发 → 构建 v$V"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "version=$V" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "HEAD 上没有 tag → 普通提交，跳过构建"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "$TAG 不是版本 tag（vX.Y.Z），跳过"; echo "should_build=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          # 判据用 Release 是否存在，不用 tag 是否存在：
+          # tag 先打、构建可能失败，拿 tag 当判据会让失败一次后永远不再重试。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG 已发布 → 跳过"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  bump-version:
+    needs: [guard]
+    if: needs.guard.outputs.should_build == 'true'
+    # job name 里不能用 needs context（只有 matrix 可用），版本号放 step summary
+    name: Prepare source snapshot
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ needs.guard.outputs.version }}
+      sha: ${{ steps.snap.outputs.sha }}
+      dep_hash: ${{ steps.snap.outputs.dep_hash }}
+    steps:
+      - name: Clone source（唯一一次跨境 clone，其余 job 用 artifact）
+        run: |
+          RETRIES=3
+          CLONED=0
+          for i in $(seq 1 $RETRIES); do
+            git clone --depth 1 --recurse-submodules --shallow-submodules \
+              --branch "${{ secrets.SOURCE_BRANCH }}" \
+              "https://${{ secrets.SOURCE_USERNAME }}:${{ secrets.SOURCE_TOKEN }}@${{ secrets.SOURCE_GIT_HOST }}/${{ secrets.SOURCE_REPO }}.git" . && { CLONED=1; break; }
+            echo "克隆失败（第 $i 次），10 秒后重试..."
+            rm -rf ./* ./.git 2>/dev/null || true
+            sleep 10
+          done
+          [ "$CLONED" = "1" ] || { echo "ERROR: 源码克隆 3 次均失败"; exit 1; }
+          test -f app_version || { echo "ERROR: 缺 app_version"; exit 1; }
+          test -f vcpkg.json || { echo "ERROR: 缺 vcpkg.json"; exit 1; }
+          test -d libs/hbb_common || { echo "ERROR: submodule 未 checkout"; exit 1; }
+
+      - name: Stamp version into workspace copy（只改工作区副本，不回写源码仓）
+        id: snap
+        run: |
+          set -euo pipefail
+          NEW_VERSION="${{ needs.guard.outputs.version }}"
+          SRC_SHA=$(git rev-parse HEAD)
+          OLD=$(cat app_version | tr -d ' \n')
+          echo "源码 app_version=$OLD → 本次构建版本=$NEW_VERSION（不提交、不推送）"
+          echo "$NEW_VERSION" > app_version
+          test "$(cat app_version)" = "$NEW_VERSION" || { echo "ERROR: app_version 写入失败"; exit 1; }
+          # 依赖指纹：只跟依赖文件变化，不再用 run_id 做 key —— 这样跨版本能长期命中
+          DEP_HASH=$(sha256sum vcpkg.json Cargo.lock | sha256sum | cut -c1-12)
+          echo "版本=$NEW_VERSION  源码sha=$SRC_SHA  dep_hash=$DEP_HASH"
+          {
+            echo "sha=$SRC_SHA"
+            echo "dep_hash=$DEP_HASH"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### 构建 v$NEW_VERSION"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 版本 | v$NEW_VERSION |"
+            echo "| 源码 commit | \`$SRC_SHA\` |"
+            echo "| 源码 app_version（构建前） | $OLD |"
+            echo "| 依赖指纹 | \`$DEP_HASH\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package source tarball（供下游 job 复用，避免 10 次跨境 clone）
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          echo "工作区大小: $(du -sh . 2>/dev/null | cut -f1)"
+          # 只打源码：排除版本库、编译产物、dart 缓存（CI 是 fresh clone，本就没有这些）
+          tar --exclude='.git' --exclude='target' \
+              --exclude='./dist' --exclude='./flutter/build' \
+              --exclude='.dart_tool' --exclude='node_modules' \
+              -czf /tmp/src.tar.gz .
+          ls -lh /tmp/src.tar.gz
+          # 清单先落盘再 grep：管道接 grep -q 会提前关闭导致 tar 报
+          # "tar: stdout: write error"（SIGPIPE），不是真的打包失败
+          tar -tzf /tmp/src.tar.gz > /tmp/srclist.txt
+          echo "包内条目数: $(wc -l < /tmp/srclist.txt)"
+          MISSING=0
+          for f in ./vcpkg.json ./app_version ./Cargo.toml ./flutter/pubspec.yaml \
+                   ./res/vcpkg/ffmpeg/portfile.cmake ./build_light_pc_flutter.sh \
+                   ./.github/actions/setup-android-env/action.yml ./.ci/upgrade/upgrade-linux.sh; do
+            grep -qx "$f" /tmp/srclist.txt || { echo "ERROR: 包内缺 $f"; MISSING=1; }
+          done
+          grep -q 'libs/hbb_common/Cargo.toml' /tmp/srclist.txt || { echo "ERROR: 包内缺 submodule"; MISSING=1; }
+          if [ "$MISSING" = "1" ]; then
+            echo "=== 包内顶层条目（前 30）==="; grep -E '^\./[^/]+/?$' /tmp/srclist.txt | head -30
+            exit 1
+          fi
+          SIZE=$(stat -c%s /tmp/src.tar.gz)
+          [ "$SIZE" -gt 5000000 ] || { echo "ERROR: 包过小（$SIZE bytes），疑似打包失败"; exit 1; }
+          echo "打包完成：$SIZE bytes"
+
+          # ── 加密后再上传 ──
+          # 本仓是 public：artifact 元数据匿名可见，内容任何 GitHub 账号都能下载，
+          # 不构成访问控制边界。包里是私有源码 + 脚本内硬编码的 MQTT 密码 /
+          # SECRET_KEY，绝不能明文上传。密码走 env（-pass env:），不进命令行参数。
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置，拒绝上传明文源码包"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in /tmp/src.tar.gz -out /tmp/src.tar.gz.enc -pass env:ZIP_PWD
+          rm -f /tmp/src.tar.gz
+          # 自检：加密文件必须以 Salted__ 开头，否则说明加密没生效（宁可不传也不能传明文）
+          [ "$(head -c 8 /tmp/src.tar.gz.enc)" = "Salted__" ] || { echo "ERROR: 加密产物文件头异常，终止"; exit 1; }
+          ENC_SIZE=$(stat -c%s /tmp/src.tar.gz.enc)
+          echo "加密完成：$ENC_SIZE bytes（明文已删除）"
+          echo "enc_size=$ENC_SIZE" >> "$GITHUB_OUTPUT"
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+
+      - name: Upload source artifact (encrypted)
+        uses: actions/upload-artifact@v4
+        with:
+          name: src-${{ needs.guard.outputs.version }}
+          path: /tmp/src.tar.gz.enc
+          retention-days: 1
+          if-no-files-found: error
+
+  # ── 链 1 · Android：环境准备 ──
+  prepare-android:
+    name: Prepare Android env
+    needs: [guard, bump-version]
+    if: needs.guard.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - name: Restore android env cache (build-env-android)
+        id: cache_android
+        uses: actions/cache/restore@v4
+        with:
+          # key 用依赖指纹（vcpkg.json + Cargo.lock），不用 run_id：
+          # 依赖不变 → key 不变 → 跨版本直接命中；依赖真变了才重编。
+          key: build-env-android-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            /home/runner/.yy_rustdesk_env/android-ndk-r23b
+            /home/runner/.yy_rustdesk_env/vcpkg
+            /home/runner/.yy_rustdesk_env/vcpkg_installed
+            /home/runner/.yy_rustdesk_env/flutter
+            /opt/gradle-7.6.4
+          restore-keys: |
+            build-env-android-v5-
+
+      - name: Setup Android env (Java/SDK/libclang，公共设置)
+        uses: ./.github/actions/setup-android-env
+
+      # 版本自增已挪到 job 末尾（编译成功后才 bump）。
+      # 原来的做法是 clone 完立刻 bump 并推回源码仓，导致每一轮**失败**的构建
+      # 也会把远端版本号 +1：2026-10-28 的 run #124/#125/#126/#127 全挂，
+      # 版本号却从 2.0.37 空涨到 2.0.41，Release 里一堆号没有对应产物。
+      # 现在产物用源码里的当前版本，编译成功后再 +1 留给下一轮。
+
+
+      - name: Ensure key.properties
+        run: |
+          if [ ! -f flutter/android/key.properties ]; then
+            cat > flutter/android/key.properties << 'PROPS'
+          storePassword=yy123456
+          keyPassword=yy123456
+          keyAlias=yy_control
+          storeFile=../yy_control.jks
+          PROPS
+            echo "key.properties 已创建"
+          fi
+          echo "keystore:"
+          ls -la flutter/android/yy_control.jks
+
+      - name: Setup Rust Android targets
+        run: |
+          # 必须固定 Rust 1.96.0 与本地编译环境一致！
+          # 历史教训：b0bfab8 误删 rustup default 后，CI 用 Actions 默认新版 Rust，
+          # 同一源码编译出的 .text 代码段不同（实测差 65KB）→ 运行时行为差异
+          # → 客户端 first_frame 解码失败降级 VP8（本地 1.96.0 正常、CI 版降级）。
+          rustup install 1.96.0 --no-self-update 2>/dev/null || true
+          rustup default 1.96.0
+          echo "Fixed Rust: $(rustc --version)"
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+
+      - name: Install Android NDK r23b（供 build 直接恢复，避免每个 APK job 重下 1GB）
+        run: |
+          NDK_DIR="$HOME/.yy_rustdesk_env/android-ndk-r23b"
+          if [ -f "$NDK_DIR/source.properties" ]; then
+            echo "NDK 已存在（缓存命中）"
+          else
+            rm -rf "$NDK_DIR"
+            echo "下载 NDK r23b（约 1GB）..."
+            OK=0
+            for i in 1 2 3; do
+              curl -sL --retry 3 --retry-all-errors --retry-delay 5 -o /tmp/ndk.zip \
+                "https://dl.google.com/android/repository/android-ndk-r23b-linux.zip" || true
+              if unzip -tq /tmp/ndk.zip >/dev/null 2>&1; then OK=1; break; fi
+              echo "NDK 压缩包损坏（第 $i 次），20 秒后重试..."
+              rm -f /tmp/ndk.zip; sleep 20
+            done
+            [ "$OK" = "1" ] || { echo "ERROR: NDK 下载 3 次均失败"; exit 1; }
+            unzip -q /tmp/ndk.zip -d "$HOME/.yy_rustdesk_env"
+            rm -f /tmp/ndk.zip
+            test -f "$NDK_DIR/source.properties" || { echo "ERROR: NDK 解压后缺 source.properties"; ls "$HOME/.yy_rustdesk_env"; exit 1; }
+            echo "NDK 就绪: $(cat "$NDK_DIR/source.properties" | tr '\n' ' ')"
+          fi
+
+      - name: Install Flutter SDK 3.24.5 (Android 构建用，纳入缓存免重复下载)
+        run: |
+          FL="$HOME/.yy_rustdesk_env/flutter"
+          if [ ! -x "$FL/bin/flutter" ]; then
+            echo "下载 Flutter SDK 3.24.5（Android）..."
+            OK=0
+            for src in \
+              "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz" \
+              "https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz"; do
+              curl -sL --retry 3 --retry-all-errors -o /tmp/flutter_android.tar.xz "$src" || true
+              if xz -t /tmp/flutter_android.tar.xz >/dev/null 2>&1; then OK=1; break; fi
+              rm -f /tmp/flutter_android.tar.xz; sleep 10
+            done
+            [ "$OK" = "1" ] || { echo "ERROR: Flutter 下载失败"; exit 1; }
+            tar xf /tmp/flutter_android.tar.xz -C "$HOME/.yy_rustdesk_env"
+            rm -f /tmp/flutter_android.tar.xz
+          fi
+          "$FL/bin/flutter" --version 2>&1 | head -1
+
+      - name: Trim vcpkg before cache (删编译中间产物)
+        if: steps.cache_android.outputs.cache-matched-key == ''
+        run: |
+          V="$HOME/.yy_rustdesk_env/vcpkg"
+          du -sh "$V" 2>/dev/null || true
+          rm -rf "$V/buildtrees" "$V/packages" "$V/.git" "$V/downloads" 2>/dev/null || true
+          du -sh "$V" 2>/dev/null || true
+
+      - name: Save android env cache (build-env-android)
+        # cache-hit 在 key 带指纹时也可能为 false（前缀回退），因此用 cache-matched-key
+        # 判断"是否命中了历史缓存"：命中就说明内容没变，无需重复上传几个 GB
+        if: steps.cache_android.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          key: build-env-android-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            /home/runner/.yy_rustdesk_env/android-ndk-r23b
+            /home/runner/.yy_rustdesk_env/vcpkg
+            /home/runner/.yy_rustdesk_env/vcpkg_installed
+            /home/runner/.yy_rustdesk_env/flutter
+            /opt/gradle-7.6.4
+
+
+  prepare-linux:
+    name: Prepare Linux env
+    needs: [guard, bump-version]
+    if: needs.guard.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    # 编译基线用 ubuntu:22.04 容器（glibc 2.35），产物 verneed 必然 ≤ 2.34。
+    # 不换 runs-on：历史两次 ubuntu-22.04 runner 失败都出在 runner 镜像与
+    # runner 侧网络（apt 源损坏、vcpkg 下载 618），Docker 官方镜像没这些问题。
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Restore apt cache（容器每轮都是全新镜像，apt 索引与 deb 包靠缓存省时间）
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/lib/apt/lists
+            /var/cache/apt/archives
+          key: apt-jammy-linux-pc-v1
+
+      - name: Bootstrap container（apt 索引 + sudo，官方镜像两者都没有）
+        run: |
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            sudo ca-certificates curl wget git file unzip zip xz-utils python3 perl
+          lsb_release -ds || cat /etc/os-release | grep PRETTY_NAME
+          echo "glibc: $(ldd --version | head -1)"
+
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - name: Restore build env cache (build-env-linux-pc)
+        id: cache_linux
+        uses: actions/cache/restore@v4
+        with:
+          # 路径必须用 ~（容器内 HOME=/github/home，写 /home/runner 会既不命中也不保存）
+          key: build-env-linux-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            ~/.yy_rustdesk_env/vcpkg
+            ~/.yy_rustdesk_env/flutter
+            ~/.rustup
+          restore-keys: |
+            build-env-linux-pc-v5-
+
+      - name: Install system dependencies (Linux 公共，避免 build 阶段重复 apt)
+        run: |
+          # 清单必须覆盖 build_light_pc_flutter.sh 的全部检测项，否则它会在
+          # build job 里再跑一次 apt（每个容器都是全新的，不共享 apt 状态）。
+          # 22.04 有 libclang-14-dev（无 17）；gcc-12 必须有 —— 脚本硬检测。
+          # build-essential 必须有：裸 ubuntu 镜像没有 make，vcpkg 的 portfile
+          # （libvpx/aom 等）在没装 Ninja 时会退回 Unix Makefiles，缺 make 直接失败
+          PKGS="build-essential libclang-14-dev pkg-config gcc-12 g++-12 \
+            libgtk-3-dev libxdo-dev libva-dev libxcb-randr0-dev libpulse-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libxfixes-dev libxtst-dev libxkbcommon-dev libpam0g-dev libsodium-dev \
+            nasm curl wget file cmake ninja-build imagemagick libunwind-dev \
+            libblkid-dev liblzma-dev libssl-dev"
+          sudo apt-get install -y -qq $PKGS || {
+            echo "直接安装失败，更新索引后重试..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq $PKGS
+          }
+          # 不设 CC/CXX：22.04 默认 gcc-11 即可，且 2.35 头文件不含 __isoc23_*
+          echo "gcc: $(gcc --version | head -1)  ninja: $(ninja --version)"
+
+      - name: Bootstrap vcpkg (2026.10.16)
+        run: |
+          set -e
+          BUILD_ENV_DIR="$HOME/.yy_rustdesk_env"
+          mkdir -p "$BUILD_ENV_DIR"
+          VCPKG_ROOT="$BUILD_ENV_DIR/vcpkg"
+          if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+            echo "克隆并编译 vcpkg..."
+            git clone --branch 2026.10.16 https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+            # bootstrap 下载 vcpkg-glibc 二进制走 GitHub CDN，并发/限流时 618，无内置重试
+            for i in 1 2 3; do
+              (cd "$VCPKG_ROOT" && ./bootstrap-vcpkg.sh -disableMetrics) && break
+              echo "bootstrap 失败（第 $i 次），30 秒后重试..."
+              rm -f "$VCPKG_ROOT/vcpkg"
+              sleep 30
+            done
+            [ -x "$VCPKG_ROOT/vcpkg" ] || { echo "ERROR: bootstrap 3 次均失败"; exit 1; }
+          else
+            echo "vcpkg 工具已存在（缓存命中）"
+          fi
+
+      - name: Install x64-linux deps
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          test -f vcpkg.json || { echo "ERROR: 仓库根缺 vcpkg.json"; exit 1; }
+          VCPKG_ROOT="$HOME/.yy_rustdesk_env/vcpkg"
+          VCPKG_INSTALLED_DIR="$VCPKG_ROOT/installed"
+          export VCPKG_INSTALLED_DIR
+          if [ ! -d "$VCPKG_INSTALLED_DIR/x64-linux/include/opus" ] || \
+             [ ! -f "$VCPKG_INSTALLED_DIR/x64-linux/include/vpx/vp8.h" ]; then
+            echo "安装 x64-linux 依赖（仅 prepare 阶段执行一次）..."
+            "$VCPKG_ROOT/vcpkg" install --triplet x64-linux --keep-going \
+              --x-install-root="$VCPKG_INSTALLED_DIR" || true
+            test -f "$VCPKG_INSTALLED_DIR/x64-linux/include/opus/opus_multistream.h" \
+              || { echo "ERROR: x64-linux 依赖安装失败"; exit 1; }
+          else
+            echo "x64-linux 依赖已就绪（缓存命中）"
+          fi
+
+      - name: Rust toolchain 1.96.0 (build_light_pc_flutter.sh 固定版本)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            . "$HOME/.cargo/env"
+          fi
+          if rustup toolchain list | grep -q '^1.96.0'; then
+            echo "Rust 1.96.0 已存在（缓存命中）"
+          else
+            echo "安装 Rust 1.96.0..."
+            rustup toolchain install 1.96.0 --profile minimal 2>&1 | tail -3
+          fi
+          rustup default 1.96.0
+          rustc --version
+
+      - name: Flutter SDK 3.24.5
+        run: |
+          set -e
+          BUILD_ENV_DIR="$HOME/.yy_rustdesk_env"
+          if [ ! -x "$BUILD_ENV_DIR/flutter/bin/flutter" ]; then
+            echo "下载 Flutter SDK 3.24.5（带 xz 完整性校验，镜像失败自动换官方源）..."
+            FLUTTER_OK=0
+            for src in \
+              "https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz" \
+              "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz"; do
+              for i in 1 2 3; do
+                curl --http1.1 --retry 3 --retry-all-errors --retry-delay 5 -sL -o /tmp/flutter_linux.tar.xz "$src" || true
+                # 镜像返回 HTML 错误页时 curl 仍 200，必须用 xz 校验真实完整性
+                if xz -t /tmp/flutter_linux.tar.xz >/dev/null 2>&1; then
+                  echo "下载校验通过: $src"; FLUTTER_OK=1; break 2
+                fi
+                echo "下载文件损坏（第 $i 次，$src），30 秒后重试..."
+                rm -f /tmp/flutter_linux.tar.xz; sleep 30
+              done
+            done
+            [ "$FLUTTER_OK" = "1" ] || { echo "ERROR: Flutter SDK 下载 2 源 3 次均校验失败"; exit 1; }
+            tar xf /tmp/flutter_linux.tar.xz -C "$BUILD_ENV_DIR"
+            rm -f /tmp/flutter_linux.tar.xz
+          else
+            echo "Flutter SDK 已存在（缓存命中）"
+          fi
+          "$BUILD_ENV_DIR/flutter/bin/flutter" --version 2>&1 | head -1 || true
+
+      - name: Trim vcpkg before cache (删编译中间产物，只留能复用的)
+        # vcpkg 目录里 buildtrees/ 和 packages/ 是编译临时产物，下游 build 阶段
+        # 只用 installed/，留着纯占体积 —— 三个 cache 加起来会顶爆 GitHub
+        # 单仓库 10GB 上限，导致 LRU 互相淘汰、每轮都 miss。
+        if: steps.cache_linux.outputs.cache-matched-key == ''
+        run: |
+          V="$HOME/.yy_rustdesk_env/vcpkg"
+          du -sh "$V" 2>/dev/null || true
+          rm -rf "$V/buildtrees" "$V/packages" "$V/.git" "$V/downloads" 2>/dev/null || true
+          du -sh "$V" 2>/dev/null || true
+
+      - name: Save cache (build-env-linux-pc)
+        # 前缀命中历史缓存就跳过上传（内容没变，没必要每轮再推几 GB）
+        if: steps.cache_linux.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          key: build-env-linux-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            ~/.yy_rustdesk_env/vcpkg
+            ~/.yy_rustdesk_env/flutter
+            ~/.rustup
+
+  prepare-windows:
+    name: Prepare Windows env
+    needs: [guard, bump-version]
+    if: needs.guard.outputs.should_build == 'true'
+    runs-on: windows-2022
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: C:\srcpkg
+
+      - name: Extract source（解密 + 解压）
+        shell: pwsh
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          if (-not $env:ZIP_PWD) { throw "ZIP_PWD secret 未配置" }
+          $ossl = "openssl"
+          if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+            $cand = "C:\Program Files\OpenSSL-Win64\bin\openssl.exe"
+            if (Test-Path $cand) { $ossl = $cand } else { throw "runner 上找不到 openssl（PATH 与默认安装路径都没有）" }
+          }
+          & $ossl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in C:\srcpkg\src.tar.gz.enc -out C:\srcpkg\src.tar.gz -pass "env:ZIP_PWD"
+          if ($LASTEXITCODE -ne 0) { throw "源码包解密失败（ZIP_PWD 不匹配或包被截断）" }
+          tar -xzf C:\srcpkg\src.tar.gz -C $env:GITHUB_WORKSPACE
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\vcpkg.json")) { Write-Host "ERROR: 源码包缺 vcpkg.json"; exit 1 }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\libs\hbb_common")) { Write-Host "ERROR: 源码包缺 submodule"; exit 1 }
+
+      - name: Restore windows env cache (build-env-windows-pc)
+        id: cache_windows
+        uses: actions/cache/restore@v4
+        with:
+          # 只缓存 installed：downloads 是源码包、LLVM 是整套编译器（2-3GB），
+          # 三个 OS 的 cache 加起来会顶爆 GitHub 单仓库 10GB 上限，LRU 互相淘汰后
+          # 每轮都 miss。LLVM 由下面 choco 现装，downloads 只在重装依赖时才需要。
+          key: build-env-windows-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            C:\vcpkg\installed
+          restore-keys: |
+            build-env-windows-pc-v5-
+
+      - name: Install LLVM (for bindgen)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            choco install llvm -y --no-progress
+          } else {
+            Write-Host "LLVM already installed"
+          }
+
+      - name: Install vcpkg deps (x64-windows-static + ffmpeg overlay)
+        shell: pwsh
+        run: |
+          # runner 镜像自带 vcpkg 在 C:\vcpkg，但 $env:VCPKG_ROOT 在部分 step 中为空 → 硬编码兜底
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { "C:\vcpkg" }
+          Write-Host "vcpkg root: $vcpkgRoot"
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) { Write-Host "ERROR: $vcpkgRoot\vcpkg.exe 不存在"; exit 1 }
+
+          # 下载目录也放 C 盘（D 盘仅约 14GB 临时盘）
+          $env:VCPKG_DOWNLOADS = "C:\vcpkg\downloads"
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows-static\lib\avcodec.lib")) {
+            Write-Host "安装 x64-windows-static 依赖（仅 prepare 阶段执行一次）..."
+            & "$vcpkgRoot\vcpkg" install --triplet x64-windows-static `
+              --x-install-root="$vcpkgRoot\installed"
+            & "$vcpkgRoot\vcpkg" install "ffmpeg[core]:x64-windows-static" --classic `
+              --overlay-ports="$env:GITHUB_WORKSPACE\res\vcpkg" `
+              --x-install-root="$vcpkgRoot\installed" 2>&1 | Select-Object -Last 5
+            if (-not (Test-Path "$vcpkgRoot\installed\x64-windows-static\lib\avcodec.lib")) {
+              Write-Host "ERROR: ffmpeg 静态库安装失败"; exit 1
+            }
+          } else {
+            Write-Host "vcpkg installed 已就绪（缓存命中）"
+          }
+
+      - name: Save cache (build-env-windows-pc)
+        # 同上：命中历史缓存就不重复上传
+        if: steps.cache_windows.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          key: build-env-windows-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            C:\vcpkg\installed
+
+  setup-light-matrix:
+    name: Generate light build matrix
+    needs: [guard, bump-version]
+    if: needs.guard.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      light_matrix: ${{ steps.gen.outputs.matrix }}
+      light_windows_variants: ${{ steps.gen.outputs.windows_variants }}
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - id: gen
+        run: |
+          # 服务器地址与公钥只从 Secrets 读取
+          LIGHT_SERVER="${{ secrets.YY_SERVER_URL }}"
+          LIGHT_KEY="${{ secrets.YY_KEY }}"
+          # 不设兜底值：本仓 public，明文不能出现。缺 secret 直接失败，
+          # 绝不静默退回官方服务器（那会表现为「目标设备不在线」）。
+          [ -n "$LIGHT_SERVER" ] || { echo "ERROR: YY_SERVER_URL secret 未配置"; exit 1; }
+          [ -n "$LIGHT_KEY" ] || { echo "ERROR: YY_KEY secret 未配置"; exit 1; }
+          MATRIX='[{"variant":"yy_light","app_name":"yy_light","artifact":"yy-desk","sfx":"","job_name_linux":"yy-desk-linux","job_name_windows":"yy-desk-windows","server_url":"'"$LIGHT_SERVER"'","key":"'"$LIGHT_KEY"'","script":"build_light_pc_flutter.sh"}]'
+          VERSION_SCRIPTS=""
+          for f in build_light_pc_*.sh; do
+            case "$(basename "$f")" in
+              build_light_pc_flutter.sh|*_local.sh) continue ;;
+            esac
+            VERSION_SCRIPTS="$VERSION_SCRIPTS $f"
+          done
+          echo "=== 发现版本脚本:${VERSION_SCRIPTS:- (无)} ==="
+          EXTRA='[]'
+          for f in $VERSION_SCRIPTS; do
+            SCRIPT_BASE=$(basename "$f" .sh)
+            VARIANT="${SCRIPT_BASE#build_light_pc_}"
+            unset YY_SERVER_URL YY_KEY YY_APP_NAME
+            . "./$f"
+            SERVER="${YY_SERVER_URL:-}"
+            KEY="${YY_KEY:-}"
+            APP_NAME="${YY_APP_NAME:-$VARIANT}"
+            if [ -z "$SERVER" ] || [ -z "$KEY" ]; then
+              echo "WARNING: $f 缺少 YY_SERVER_URL 或 YY_KEY，跳过"
+              continue
+            fi
+            ARTIFACT="yy-desk"
+            # 变体段必须紧跟平台（家族-平台-变体-架构），否则 is_self_update_item
+            # 的 `yy-desk-{plat}-` 前缀判定不命中，OTA 会走 other-app 分支。
+            SFX="-${VARIANT}"
+            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-desk-linux-$VARIANT','job_name_windows':'yy-desk-windows-$VARIANT','server_url':'$SERVER','key':'$KEY','script':'$f'}); print(json.dumps(extra))")
+          done
+          MATRIX=$(echo "$MATRIX" | python3 -c "import json,sys; m=json.load(sys.stdin); m.extend(json.loads('''$EXTRA''')); print(json.dumps(m))")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          # Windows 侧变体 = 全部变体（yy_light / yutomat 均有三平台对应版本）
+          echo "windows_variants=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "生成矩阵: $MATRIX"
+  setup-control-matrix:
+    name: Generate control build matrix
+    needs: [guard, bump-version]
+    if: needs.guard.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      control_matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - id: gen
+        run: |
+          # 标准版 yy_control 总是构建。服务器/key 优先 secrets，
+          # 未配置时必须兜底默认值 —— 空值传进 env 后 option_env! 不覆盖，
+          # librustdesk.so 会连官方服务器，表现为「目标设备不在线或不存在」。
+          CONTROL_SERVER="${{ secrets.YY_SERVER_URL }}"
+          CONTROL_KEY="${{ secrets.YY_KEY }}"
+          # 同 light：不设兜底，缺 secret 直接失败
+          [ -n "$CONTROL_SERVER" ] || { echo "ERROR: YY_SERVER_URL secret 未配置"; exit 1; }
+          [ -n "$CONTROL_KEY" ] || { echo "ERROR: YY_KEY secret 未配置"; exit 1; }
+          MATRIX='[{"variant":"yy_control","app_name":"yy_control","artifact":"yy-control","sfx":"","job_name_linux":"yy-control-linux","job_name_windows":"yy-control-windows","server_url":"'"$CONTROL_SERVER"'","key":"'"$CONTROL_KEY"'"}]'
+          # 扫描版本脚本（排除 build_control_flutter.sh 构建模板）
+          VERSION_SCRIPTS=""
+          for f in build_control_*.sh; do
+            case "$(basename "$f")" in
+              build_control_flutter.sh) continue ;;
+            esac
+            VERSION_SCRIPTS="$VERSION_SCRIPTS $f"
+          done
+          echo "=== 发现版本脚本:${VERSION_SCRIPTS:- (无)} ==="
+          EXTRA='[]'
+          for f in $VERSION_SCRIPTS; do
+            SCRIPT_BASE=$(basename "$f" .sh)
+            VARIANT="${SCRIPT_BASE#build_control_}"
+            # 清空上次残留，再 source 脚本读取其 export 的 YY_SERVER_URL / YY_KEY / YY_APP_NAME
+            unset YY_SERVER_URL YY_KEY YY_APP_NAME
+            . "./$f"
+            SERVER="${YY_SERVER_URL:-}"
+            KEY="${YY_KEY:-}"
+            APP_NAME="${YY_APP_NAME:-$VARIANT}"
+            if [ -z "$SERVER" ] || [ -z "$KEY" ]; then
+              echo "WARNING: $f 缺少 YY_SERVER_URL 或 YY_KEY，跳过"
+              continue
+            fi
+            ARTIFACT="yy-control"
+            # 同 light：变体段紧跟平台，家族名固定 yy-control
+            SFX="-${VARIANT}"
+            EXTRA=$(echo "$EXTRA" | python3 -c "import json,sys; extra=json.load(sys.stdin); extra.append({'variant':'$VARIANT','app_name':'$APP_NAME','artifact':'$ARTIFACT','sfx':'$SFX','job_name_linux':'yy-control-linux-$VARIANT','job_name_windows':'yy-control-windows-$VARIANT','server_url':'$SERVER','key':'$KEY'}); print(json.dumps(extra))")
+          done
+          # 合并标准版 + 版本
+          MATRIX=$(echo "$MATRIX" | python3 -c "import json,sys; m=json.load(sys.stdin); m.extend(json.loads('''$EXTRA''')); print(json.dumps(m))")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "生成矩阵: $MATRIX"
+
+  # ============================================================
+  # Linux — AppImage
+  # 依赖 apt 系统包 + pkg-config (不依赖 vcpkg)
+  # 矩阵：标准版 yy_control + 各版本脚本，产物按变体命名
+  # ============================================================
+
+  # ── 链 1 · Android：构建 ──
+  build-android:
+    if: needs.guard.outputs.should_build == 'true'
+    name: ${{ matrix.job_name || 'yy-desk-apk' }}
+    needs: [guard, bump-version, prepare-android]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job_name: yy-desk-apk
+            variant: ''
+            app_name: yy_light
+            script: flutter/build_light.sh
+          - job_name: yy-desk-apk-yutomat
+            variant: yutomat
+            app_name: yy_light_yutomat
+            script: flutter/build_light_yutomat.sh
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+
+
+      - name: Cache Gradle dependencies (规避 Maven 429 限流)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('flutter/android/**/*.gradle*', 'flutter/android/**/gradle-wrapper.properties') }}-v1
+          restore-keys: |
+            gradle-android-
+
+      - name: Restore android env (NDK + vcpkg-android，来自 prepare-android)
+        uses: actions/cache/restore@v4
+        with:
+          key: build-env-android-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            /home/runner/.yy_rustdesk_env/android-ndk-r23b
+            /home/runner/.yy_rustdesk_env/vcpkg
+            /home/runner/.yy_rustdesk_env/vcpkg_installed
+            /home/runner/.yy_rustdesk_env/flutter
+            /opt/gradle-7.6.4
+          restore-keys: |
+            build-env-android-v5-
+
+      - name: Setup Android env (Java/SDK/libclang，公共设置)
+        uses: ./.github/actions/setup-android-env
+
+      - name: Pre-cache Gradle distribution + wrapper bypass
+        run: |
+          set -e
+          GRADLE_VER="7.6.4"
+          if [ ! -d "/opt/gradle-${GRADLE_VER}" ]; then
+            echo "下载 Gradle $GRADLE_VER ..."
+            OK=0
+            for i in 1 2 3; do
+              curl -sL --connect-timeout 30 --max-time 600 -o /tmp/gradle-bin.zip \
+                "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" || true
+              SIZE=$(stat --format=%s /tmp/gradle-bin.zip 2>/dev/null || echo 0)
+              echo "Gradle 下载: $SIZE bytes（第 $i 次）"
+              # 大小 + zip 完整性双重校验（截断/错误页都识别）
+              if [ "$SIZE" -gt 100000000 ] && unzip -tq /tmp/gradle-bin.zip >/dev/null 2>&1; then
+                sudo unzip -qo /tmp/gradle-bin.zip -d /opt/
+                OK=1; break
+              fi
+              echo "Gradle 下载校验失败，30 秒后重试..."
+              rm -f /tmp/gradle-bin.zip; sleep 30
+            done
+            [ "$OK" = "1" ] || { echo "ERROR: Gradle ${GRADLE_VER} 下载 3 次均失败"; exit 1; }
+          else
+            echo "Gradle ${GRADLE_VER} 已存在（缓存命中）"
+          fi
+
+          # 双保险绕过 wrapper 联网下载（downloads.gradle-dn.com DNS 不可解析）：
+          # 1) gradlew 直接 exec 本地 gradle；2) wrapper properties 指向本地 zip
+          rm -f /tmp/gradle-bin.zip
+          printf '#!/bin/bash\nexec /opt/gradle-%s/bin/gradle "$@"\n' "$GRADLE_VER" > flutter/android/gradlew
+          chmod +x flutter/android/gradlew
+          WRAPPER_PROPS="flutter/android/gradle/wrapper/gradle-wrapper.properties"
+          if [ -f "$WRAPPER_PROPS" ]; then
+            sed -i "s|^distributionUrl=.*|distributionUrl=file\:/opt/gradle-${GRADLE_VER}/gradle-${GRADLE_VER}-bin.zip|" "$WRAPPER_PROPS"
+            echo "已重写 distributionUrl:"; grep distributionUrl "$WRAPPER_PROPS"
+          fi
+
+
+      # 版本自增已挪到 job 末尾（编译成功后才 bump）。
+      # 原来的做法是 clone 完立刻 bump 并推回源码仓，导致每一轮**失败**的构建
+      # 也会把远端版本号 +1：2026-10-28 的 run #124/#125/#126/#127 全挂，
+      # 版本号却从 2.0.37 空涨到 2.0.41，Release 里一堆号没有对应产物。
+      # 现在产物用源码里的当前版本，编译成功后再 +1 留给下一轮。
+
+
+      - name: Ensure key.properties
+        run: |
+          if [ ! -f flutter/android/key.properties ]; then
+            cat > flutter/android/key.properties << 'PROPS'
+          storePassword=yy123456
+          keyPassword=yy123456
+          keyAlias=yy_control
+          storeFile=../yy_control.jks
+          PROPS
+            echo "key.properties 已创建"
+          fi
+          echo "keystore:"
+          ls -la flutter/android/yy_control.jks
+
+      - name: Setup Rust Android targets
+        run: |
+          # 必须固定 Rust 1.96.0 与本地编译环境一致！
+          # 历史教训：b0bfab8 误删 rustup default 后，CI 用 Actions 默认新版 Rust，
+          # 同一源码编译出的 .text 代码段不同（实测差 65KB）→ 运行时行为差异
+          # → 客户端 first_frame 解码失败降级 VP8（本地 1.96.0 正常、CI 版降级）。
+          rustup install 1.96.0 --no-self-update 2>/dev/null || true
+          rustup default 1.96.0
+          echo "Fixed Rust: $(rustc --version)"
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+
+      - name: Setup + Build APK
+        # 传给 Rust 的编译期常量（option_env!）。为空时 build_light.sh 用自身默认值。
+        # 之前这里缺失，导致 Rust 层拿不到 terminal-server-url / secret-key：
+        #   · API 地址回退成「信令端口 - 2」= 21114
+        #   · 请求签名用空密钥，后端返回 INVALID_SIGN
+        env:
+          YY_SERVER_URL: ${{ secrets.YY_SERVER_URL }}
+          YY_KEY: ${{ secrets.YY_KEY }}
+          YY_TERMINAL_URL: ${{ secrets.YY_TERMINAL_URL }}
+          YY_SECRET_KEY: ${{ secrets.YY_SECRET_KEY }}
+        run: |
+          set -e -o pipefail
+          exec 5>&1  # 保存原始 stdout
+          exec > >(tee /tmp/build-output.log) 2>&1
+
+          # 强制 ANDROID_NDK_ROOT 与 ANDROID_NDK_HOME 一致（避免 cargo-ndk 用错 NDK 版本）
+          export BUILD_ENV_DIR="$HOME/.yy_rustdesk_env"
+          mkdir -p "$BUILD_ENV_DIR"
+          export NDK_DIR="$BUILD_ENV_DIR/android-ndk-r23b"
+          export ANDROID_NDK_HOME="$NDK_DIR"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+
+          # NDK 缓存完整性校验：解压中断会留下残缺目录，若被缓存下来会毒化之后所有构建。
+          # source.properties 是官方包根目录标志文件，缺它说明解压没完成。
+          if [ -d "$NDK_DIR" ] && [ ! -f "$NDK_DIR/source.properties" ]; then
+            echo "NDK 目录残缺（缺 source.properties），删除重下"
+            rm -rf "$NDK_DIR"
+          fi
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "=== 下载 NDK r23b ==="
+            NDK_ZIP="/tmp/ndk-r23b.zip"
+            NDK_URL="https://dl.google.com/android/repository/android-ndk-r23b-linux.zip"
+            # run #125/#126 是同一类失败：curl: (92) HTTP/2 stream not closed cleanly，
+            # 进度条卡在 1.6% / 24.8% 后上游重置连接。与代码无关，是下载链路抖动。
+            # 三条处置：强制 HTTP/1.1（绕开 h2 流被重置）、-C - 断点续传（保住已下字节）、
+            # 外层重试 5 次（每次重试接着已下部分继续，不从头来）。
+            for i in 1 2 3 4 5; do
+              echo "--- NDK 下载尝试 $i/5（已下 $(du -h "$NDK_ZIP" 2>/dev/null | cut -f1 || echo 0) ）---"
+              if curl -# -L --http1.1 -C - \
+                   --connect-timeout 30 \
+                   --retry 3 --retry-delay 5 --retry-all-errors \
+                   -o "$NDK_ZIP" "$NDK_URL"; then
+                break
+              fi
+              echo "下载中断，5 秒后从断点续传"
+              sleep 5
+            done
+            # 半截 zip 解压只会得到残缺 NDK（缺文件却看似成功），必须先校验再解压
+            if ! unzip -tq "$NDK_ZIP" > /dev/null 2>&1; then
+              echo "NDK zip 校验失败，下载不完整："
+              ls -lh "$NDK_ZIP" 2>/dev/null || echo "  zip 文件不存在"
+              exit 1
+            fi
+            unzip -q "$NDK_ZIP" -d "$BUILD_ENV_DIR"
+            rm -f "$NDK_ZIP"
+            echo "NDK 就绪"
+          fi
+
+          export VCPKG_DIR="$BUILD_ENV_DIR/vcpkg"
+          if [ ! -x "$VCPKG_DIR/vcpkg" ]; then
+            echo "=== 下载 vcpkg ==="
+            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            # bootstrap 内部下载 vcpkg-glibc 二进制，CDN 瞬时限流（curl 618）且无内置重试
+            for i in 1 2 3; do
+              "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics && break
+              echo "bootstrap 失败（第 $i 次），30 秒后重试..."
+              rm -f "$VCPKG_DIR/vcpkg"
+              sleep 30
+            done
+            [ -x "$VCPKG_DIR/vcpkg" ] || { echo "ERROR: bootstrap 3 次均失败"; exit 1; }
+          fi
+
+          export VCPKG_INSTALLED_DIR="$BUILD_ENV_DIR/vcpkg_installed"
+          export VCPKG_ROOT="$VCPKG_DIR"
+
+          # 装 arm64-android 依赖（--classic 逐个指定，避免复杂包失败拖累全局）
+          # ffmpeg 必须装 + 锁定版本：hwcodec build.rs 无条件编译 ffmpeg_ram C++，
+          # 其代码兼容 ffmpeg ≤7.1（AVFrame.key_frame 在 8.x 已删除 → 编译失败）。
+          # 项目 res/vcpkg/ffmpeg 是 7.1 overlay port，--overlay-ports 强制用 7.1。
+          cd "$GITHUB_WORKSPACE"
+          if [ ! -d "$VCPKG_INSTALLED_DIR/arm64-android/include/opus" ]; then
+            echo "=== 安装 arm64-android 依赖 ==="
+            "$VCPKG_DIR/vcpkg" install --classic \
+              "opus:arm64-android" \
+              "libvpx:arm64-android" \
+              "libyuv:arm64-android" \
+              "aom:arm64-android" \
+              "oboe:arm64-android" \
+              "cpu-features:arm64-android" \
+              "ffmpeg:arm64-android" \
+              --overlay-ports="$GITHUB_WORKSPACE/res/vcpkg" \
+              --x-install-root="$VCPKG_INSTALLED_DIR"
+          fi
+          if [ ! -d "$VCPKG_INSTALLED_DIR/arm-neon-android/include/opus" ]; then
+            echo "=== 安装 arm-neon-android 依赖 ==="
+            "$VCPKG_DIR/vcpkg" install --classic \
+              "opus:arm-neon-android" \
+              "libvpx:arm-neon-android" \
+              "libyuv:arm-neon-android" \
+              "aom:arm-neon-android" \
+              "oboe:arm-neon-android" \
+              "cpu-features:arm-neon-android" \
+              "ffmpeg:arm-neon-android" \
+              --overlay-ports="$GITHUB_WORKSPACE/res/vcpkg" \
+              --x-install-root="$VCPKG_INSTALLED_DIR"
+          fi
+
+          # 验证
+          echo "=== arm64 headers ==="
+          find "$VCPKG_INSTALLED_DIR/arm64-android/include" -name "*.h" 2>/dev/null | wc -l
+          echo "=== arm64 libs ==="
+          ls "$VCPKG_INSTALLED_DIR/arm64-android/lib/" 2>/dev/null | wc -l
+          
+          # 用空桩替换 oboe 库（避免与 oboe-sys crate 编译的版本重复符号）
+          for triplet in arm64-android arm-neon-android; do
+            OBOE_DIR="$VCPKG_INSTALLED_DIR/$triplet/lib"
+            if [ -f "$OBOE_DIR/liboboe.a" ]; then
+              echo "替换 $triplet/liboboe.a 为空桩"
+              rm -f "$OBOE_DIR/liboboe.a" "$OBOE_DIR/liboboe.so"
+              # 创建空的目标文件
+              echo '' | "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" -c -x c - -o /tmp/oboe_stub.o 2>/dev/null || touch /tmp/oboe_stub.o
+              "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" crs "$OBOE_DIR/liboboe.a" /tmp/oboe_stub.o 2>/dev/null || true
+              rm -f /tmp/oboe_stub.o
+            fi
+          done
+
+          # 单变体构建：job 由 matrix 驱动（apk-yydesk / apk-yydesk-yutomat）
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          # 统一版本：把 bump 版本写进 Cargo.toml（APK 的 versionName/versionCode 源）
+          sed -i "s/^version = \".*\"/version = \"${{ needs.bump-version.outputs.version }}\"/" Cargo.toml
+          grep '^version' Cargo.toml
+          VERSION=$(grep -oP '^version\s*=\s*"\K[^"]+' Cargo.toml)
+          APK_OUT="$GITHUB_WORKSPACE/flutter/build/app/outputs/flutter-apk/app-yy-light-release.apk"
+          JOB_NAME="${{ matrix.job_name }}"
+
+          echo "=== 开始 ${{ matrix.script }}（$JOB_NAME）==="
+          bash "${{ matrix.script }}"
+
+          if [ -f "$APK_OUT" ]; then
+            cp "$APK_OUT" "$GITHUB_WORKSPACE/dist/${JOB_NAME}-v${VERSION}.apk"
+            echo "APK: dist/${JOB_NAME}-v${VERSION}.apk"
+            ls -lh "$GITHUB_WORKSPACE/dist/${JOB_NAME}-v${VERSION}.apk"
+          else
+            echo "ERROR: 构建后未找到 APK ($APK_OUT)"
+            exit 1
+          fi
+
+          echo "=== dist 产物 ==="
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+          echo "YY_VERSION=$VERSION" >> $GITHUB_ENV
+
+      - name: Upload diagnostic (on failure)
+        if: failure()
+        run: |
+          mkdir -p /tmp/diag
+          echo "=== Build output (last 150 lines) ===" > /tmp/diag/report.txt
+          tail -150 /tmp/build-output.log 2>/dev/null >> /tmp/diag/report.txt
+          echo "" >> /tmp/diag/report.txt
+          echo "=== Vcpkg arm64-android ===" >> /tmp/diag/report.txt
+          find /home/runner/.yy_rustdesk_env/vcpkg_installed/arm64-android/include -type f -name "*.h" 2>/dev/null | sort >> /tmp/diag/report.txt
+          ls -la /home/runner/.yy_rustdesk_env/vcpkg_installed/arm64-android/lib/ 2>/dev/null >> /tmp/diag/report.txt
+
+      - name: Upload diagnostic artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic-${{ github.run_id }}
+          path: /tmp/diag/
+          retention-days: 3
+
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.job_name }}
+          path: dist/*.apk
+
+  build-light-linux:
+    if: needs.guard.outputs.should_build == 'true'
+    name: ${{ matrix.job_name_linux || 'yy-desk-linux' }}
+    needs: [guard, bump-version, prepare-linux, setup-light-matrix]
+    runs-on: ubuntu-24.04
+    # 与 prepare-linux 同一基线镜像，否则缓存里的 vcpkg 产物与编译环境 glibc 不一致
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup-light-matrix.outputs.light_matrix) }}
+
+    steps:
+      - name: Restore apt cache（容器每轮都是全新镜像）
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/lib/apt/lists
+            /var/cache/apt/archives
+          key: apt-jammy-linux-pc-v1
+
+      - name: Bootstrap container + 全量系统依赖（一次装齐，让构建脚本跳过自检安装）
+        run: |
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            sudo ca-certificates curl wget git file unzip zip xz-utils python3 perl \
+            ninja-build binutils build-essential pkg-config \
+            libclang-14-dev gcc-12 g++-12 \
+            libgtk-3-dev libxdo-dev libva-dev libxcb-randr0-dev libpulse-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libxfixes-dev libxtst-dev libxkbcommon-dev libpam0g-dev libsodium-dev \
+            nasm cmake imagemagick libunwind-dev libblkid-dev liblzma-dev libssl-dev
+          lsb_release -ds || cat /etc/os-release | grep PRETTY_NAME
+          echo "gcc: $(gcc --version | head -1)  ninja: $(ninja --version)"
+
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - name: Restore build env (vcpkg + Flutter，来自 prepare-env)
+        uses: actions/cache/restore@v4
+        with:
+          key: build-env-linux-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            ~/.yy_rustdesk_env/vcpkg
+            ~/.yy_rustdesk_env/flutter
+            ~/.rustup
+          restore-keys: |
+            build-env-linux-pc-v5-
+
+      - name: Set VCPKG_ROOT + LIBCLANG_PATH
+        run: |
+          # hwcodec build.rs 直接 unwrap VCPKG_ROOT，缺失即 NotPresent panic；
+          # libclang 供 bindgen（debian 共享库在 /usr/lib/x86_64-linux-gnu）
+          echo "VCPKG_ROOT=$HOME/.yy_rustdesk_env/vcpkg" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          test -x "$HOME/.yy_rustdesk_env/vcpkg/vcpkg" && echo "vcpkg 就绪" || echo "WARN: vcpkg 不存在（缓存未命中）"
+
+      - name: Build (build_light_pc_flutter.sh 自包含环境)
+        run: |
+          # 完全复用本机构建脚本：自动检测并安装所有依赖
+          # (系统包 sudo apt / Rust rustup / vcpkg+依赖 / Flutter SDK)
+          bash build_light_pc_flutter.sh
+        env:
+          YY_SERVER_URL: ${{ matrix.server_url }}
+          YY_KEY: ${{ matrix.key }}
+          YY_APP_NAME: ${{ matrix.app_name }}
+          # MQTT / terminal-url / secret-key 不传：脚本默认值与 APK 正式版一致
+          # (服务器地址 / MQTT 用户 / 终端上报地址，见私有仓脚本默认值)
+          # 显式传空会覆盖脚本默认值，导致产物无上报配置
+          YY_OUTPUT_NAME: ${{ matrix.artifact }}
+          PC_LIGHT_VERSION: ${{ needs.bump-version.outputs.version }}
+          SKIP_SYSTEM_DEPS: ''
+          # ★ runner 在海外，必须用 Flutter 官方源。脚本默认 flutter-io.cn（国内镜像），
+          #   跨洋下载 ~700MB SDK 速度爬到 0.1%，最后 HTTP/2 断流 curl (92) 整个 job 失败
+          #   （2026-11-20 release-light-20261120114224 Linux yutomat 事故）
+          FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+          # ★ 锁定 Rust 版本：runner 镜像的 rust 随更新浮动，2026-11 的新 rustc 类型推断
+          #   变化（rust#148922）让老依赖 wl-clipboard-rs 0.9.0 编译失败 E0277。本地 1.96.0
+          #   全依赖验证通过，锁同一版本保证 CI 与本地一致
+          RUSTUP_TOOLCHAIN: 1.96.0
+
+      - name: Verify GLIBC baseline (light)
+        # 旧门禁读 target/release/librustdesk.so（实际产物叫 liblibrustdesk.so），
+        # 文件不存在 → objdump 无输出 → grep 不匹配 → 打印 OK，从上线起就是空转。
+        # 这里：路径正确 + test -f 兜底 + 阈值比较（不是写死 2.39）+ light/control 都有。
+        run: |
+          set -euo pipefail
+          BASE=2.34
+          maxglibc() { objdump -T "$1" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1; }
+          over() { [ "$(printf '%s\n%s\n' "$1" "$BASE" | sort -V | tail -1)" != "$BASE" ]; }
+          SO="target/release/liblibrustdesk.so"
+          test -f "$SO" || { echo "ERROR: cargo 产物不存在：$SO"; ls -la target/release/*.so 2>/dev/null || true; exit 1; }
+          MAX=$(maxglibc "$SO")
+          echo "$SO: maxGLIBC=$MAX（基线 $BASE）"
+          if over "$MAX"; then
+            echo "ERROR: maxGLIBC=$MAX 超过基线 $BASE —— 低于该基线的系统会拒绝加载"
+            objdump -T "$SO" | grep -E 'GLIBC_2\.(3[5-9]|[4-9][0-9])' || true
+            exit 1
+          fi
+          BUNDLE="dist/${{ matrix.artifact }}-flutter-linux-x86_64/lib/librustdesk.so"
+          test -f "$BUNDLE" || { echo "ERROR: bundle 内缺 librustdesk.so：$BUNDLE"; ls -la "dist/${{ matrix.artifact }}-flutter-linux-x86_64/lib" 2>/dev/null || true; exit 1; }
+          M2=$(maxglibc "$BUNDLE")
+          echo "bundle/librustdesk.so: maxGLIBC=$M2"
+          if over "$M2"; then echo "ERROR: bundle maxGLIBC=$M2 超过 $BASE"; exit 1; fi
+          echo "OK: light 产物基线达标"
+
+      - name: Package tar.gz (Linux 绿色目录主形态)
+        run: |
+          # Linux 主形态 = tar.gz 绿色目录（解压即用，直接跑目录内 yy_light，无 AppImage FUSE）
+          # 背景: AppImage FUSE 挂载在 Deepin/新内核(6.x) mmap 访问 SIGBUS (Bus error)，
+          #       绿色目录无此问题；OTA 自更新走目录切换语义（zip/targz 同）。
+          # 解压结构固定（不带版本）：yy-desk/yy-desk-linux[-yutomat]/yy-desk
+          # 客户端更新解压覆盖同名目录即可，桌面快捷方式指向 ~/yy-desk/yy-desk-linux/yy-desk 不变
+          NAME="${{ matrix.artifact }}"
+          SFX="${{ matrix.sfx }}"
+          VERSION="${{ needs.bump-version.outputs.version }}"
+          BUNDLE="dist/$NAME-flutter-linux-x86_64"
+          test -f "$BUNDLE/yy_light" || { echo "ERROR: bundle 缺 yy_light"; ls "$BUNDLE"; exit 1; }
+          # 二进制改名：yy_light → yy-desk（产品名统一，快捷方式路径随之固定）
+          mv -f "$BUNDLE/yy_light" "$BUNDLE/yy-desk"
+          chmod +x "$BUNDLE/yy-desk"
+          test -f "$BUNDLE/yy-desk" || { echo "ERROR: 二进制改名失败"; ls "$BUNDLE"; exit 1; }
+          mkdir -p dist
+          # 升级脚本随包（停旧→备份→覆盖→启动）
+          cp .ci/upgrade/upgrade-linux.sh "$BUNDLE/upgrade-linux.sh"
+          chmod +x "$BUNDLE/upgrade-linux.sh"
+          # 包内一层版本目录（yy-desk-linux-x86_64-v<版本>/）：mgmt OTA 的 flatten
+          # 与版本目录模型依赖此结构，不能改成固定目录名
+          tar czf "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz" \
+            --transform "s|^$NAME-flutter-linux-x86_64|$NAME-linux${SFX}-x86_64-v$VERSION|" \
+            -C dist "$NAME-flutter-linux-x86_64"
+          echo "=== tar.gz 产物（解压后目录名带版本）==="
+          ls -la "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz"
+          tar tzf "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz" | head -5
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64
+          path: dist/${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.tar.gz
+
+  # ============================================================
+  # Windows — 绿色版目录打包 zip
+  # 参数与 Linux 完全对齐（MQTT/TERMINAL/SECRET 用脚本默认值 = APK 正式参数）
+  # ============================================================
+  build-light-windows:
+    if: needs.guard.outputs.should_build == 'true'
+    name: ${{ matrix.job_name_windows || 'yy-desk-windows' }}
+    needs: [guard, bump-version, prepare-windows, setup-light-matrix]
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup-light-matrix.outputs.light_windows_variants) }}
+
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: C:\srcpkg
+
+      - name: Extract source（解密 + 解压）
+        shell: pwsh
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          if (-not $env:ZIP_PWD) { throw "ZIP_PWD secret 未配置" }
+          $ossl = "openssl"
+          if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+            $cand = "C:\Program Files\OpenSSL-Win64\bin\openssl.exe"
+            if (Test-Path $cand) { $ossl = $cand } else { throw "runner 上找不到 openssl（PATH 与默认安装路径都没有）" }
+          }
+          & $ossl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in C:\srcpkg\src.tar.gz.enc -out C:\srcpkg\src.tar.gz -pass "env:ZIP_PWD"
+          if ($LASTEXITCODE -ne 0) { throw "源码包解密失败（ZIP_PWD 不匹配或包被截断）" }
+          tar -xzf C:\srcpkg\src.tar.gz -C $env:GITHUB_WORKSPACE
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\vcpkg.json")) { Write-Host "ERROR: 源码包缺 vcpkg.json"; exit 1 }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\libs\hbb_common")) { Write-Host "ERROR: 源码包缺 submodule"; exit 1 }
+
+      - name: Install LLVM (for bindgen)
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            choco install llvm -y --no-progress
+          } else {
+            Write-Host "LLVM already installed"
+          }
+        shell: pwsh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fetch dependencies (for magnum-opus patching)
+        run: cargo fetch
+
+      - name: Fix magnum-opus build.rs (opus header path include both flat and subdir)
+        run: python3 scripts/fix-magnum-opus.py
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+
+      - name: Setup vcpkg (C:\vcpkg 预装，缺失则 clone+bootstrap)
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "C:\vcpkg"
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
+            git clone --branch 2026.10.16 https://github.com/microsoft/vcpkg.git $vcpkgRoot
+            & "$vcpkgRoot\bootstrap-vcpkg.bat" -disableMetrics
+          }
+          $env:VCPKG_ROOT = $vcpkgRoot
+          echo "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          Write-Host "vcpkg ready: $vcpkgRoot"
+
+      - name: Restore vcpkg cache (downloads + installed，来自 prepare)
+        uses: actions/cache/restore@v4
+        with:
+          key: build-env-windows-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          restore-keys: |
+            build-env-windows-pc-v5-
+          path: |
+            C:\vcpkg\installed
+
+      - name: Install NASM 2.16 (aom 需要 -Ox)
+        shell: pwsh
+        run: |
+          $nasmDir = "C:\nasm-2.16"
+          if (-not (Test-Path "$nasmDir\nasm.exe")) {
+            New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+            curl.exe -sL -o "$nasmDir\nasm.zip" "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip"
+            Expand-Archive -Path "$nasmDir\nasm.zip" -DestinationPath $nasmDir -Force
+            Get-ChildItem "$nasmDir" -Recurse -Filter "nasm.exe" | ForEach-Object { Copy-Item $_.FullName "$nasmDir\nasm.exe" -Force }
+          }
+          echo "$nasmDir" >> $env:GITHUB_PATH
+
+      - name: Verify vcpkg dependencies (prepare 已装好，缺失才补装)
+        shell: pwsh
+        run: |
+          # 关键：判定标准必须与 prepare 一致（看文件是否存在）。
+          # 若跑 `vcpkg install`，vcpkg 会按自己的 ABI 记账判断，旧缓存
+          # 的 ABI 与当前工具链不符时会重编 aom/ffmpeg（并重新下载 cmake）。
+          $env:VCPKG_DOWNLOADS = "C:\vcpkg\downloads"
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+          $inc = "$env:VCPKG_ROOT\installed\x64-windows-static\include"
+          $lib = "$env:VCPKG_ROOT\installed\x64-windows-static\lib"
+          if ((Test-Path "$inc\opus\opus_multistream.h") -and (Test-Path "$lib\avcodec.lib")) {
+            Write-Host "vcpkg 依赖已由 prepare 提供（opus + ffmpeg），跳过安装"
+          } else {
+            Write-Host "vcpkg 依赖缺失（缓存未命中），回退到安装..."
+            Set-Location $env:GITHUB_WORKSPACE
+            & "$env:VCPKG_ROOT\vcpkg" install --triplet x64-windows-static --keep-going `
+              --x-install-root="$env:VCPKG_ROOT\installed" 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: manifest 安装失败"; exit 1 }
+            & "$env:VCPKG_ROOT\vcpkg" install "ffmpeg[core]:x64-windows-static" --classic `
+              --overlay-ports="$env:GITHUB_WORKSPACE\res\vcpkg" `
+              --x-install-root="$env:VCPKG_ROOT\installed" 2>&1 | Select-Object -Last 20
+          }
+          if (-not (Test-Path "$lib\avcodec.lib")) { Write-Host "ERROR: ffmpeg avcodec.lib missing"; exit 1 }
+          if (-not (Test-Path "$inc\opus\opus_multistream.h")) { Write-Host "ERROR: opus header missing"; exit 1 }
+          Write-Host "OK: opus + ffmpeg 就绪"
+      - name: Set VCPKG_ROOT for cargo（hwcodec/magnum-opus build.rs 直接读该变量）
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "C:\vcpkg"
+          echo "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          echo "VCPKG_ROOT=$vcpkgRoot"
+
+      - name: Set Rust env vars for vcpkg
+        shell: pwsh
+        run: |
+          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> $env:GITHUB_ENV
+
+      - name: Build WindowInjection.dll（隐私模式置顶窗口注入 DLL，锁上游 v0.3）
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          if ($LASTEXITCODE -ne 0) { Write-Error "clone failed"; exit 1 }
+          Push-Location RustDeskTempTopMostWindow
+          git checkout 53b548a5398624f7149a382000397993542ad796
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe | Format-List
+          $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe | Select-Object -First 1
+          if (-not $msbuild) { Write-Error "MSBuild not found via vswhere"; exit 1 }
+          Write-Host "MSBuild: $msbuild"
+          & $msbuild "WindowInjection/WindowInjection.vcxproj" -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10 -m
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "=== msbuild failed, exit $code, dump WindowInjection dir ==="
+            Get-ChildItem -Recurse WindowInjection | Select-Object -First 40 FullName | Format-Table -AutoSize
+            Pop-Location
+            exit 1
+          }
+          $dll = Get-ChildItem -Path . -Recurse -Filter WindowInjection.dll | Select-Object -First 1
+          Pop-Location
+          if (-not $dll) { Write-Error "WindowInjection.dll not found after build"; exit 1 }
+          Copy-Item $dll.FullName "$env:GITHUB_WORKSPACE\WindowInjection.dll" -Force
+          Get-Item "$env:GITHUB_WORKSPACE\WindowInjection.dll" | Format-List Name,Length
+
+      - name: Redirect flutter build to C:（D 盘仅 14GB，避免 INSTALL 写满报 MSB3073）
+        shell: pwsh
+        run: |
+          Get-PSDrive C,D -ErrorAction SilentlyContinue |
+            Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} |
+            Format-Table -AutoSize | Out-String | Write-Host
+          New-Item -ItemType Directory -Force -Path C:\flutter-build | Out-Null
+          New-Item -ItemType Directory -Force -Path C:\temp | Out-Null
+          echo "TEMP=C:\temp" >> $env:GITHUB_ENV
+          echo "TMP=C:\temp" >> $env:GITHUB_ENV
+          $b = Join-Path $env:GITHUB_WORKSPACE "flutter\build"
+          if (Test-Path $b) { Remove-Item $b -Recurse -Force -ErrorAction SilentlyContinue }
+          cmd /c mklink /J "$b" C:\flutter-build | Out-Null
+          if (-not (Test-Path $b)) { Write-Host "ERROR: junction 创建失败"; exit 1 }
+          Write-Host "flutter\build -> C:\flutter-build（D 盘压力已卸载）"
+
+      - name: Build & Package per variant（串行双变体，单变体失败不阻断后续）
+        shell: pwsh
+        run: |
+          $variants = '${{ needs.setup-light-matrix.outputs.light_windows_variants }}' | ConvertFrom-Json
+          if (-not $variants -or @($variants).Count -eq 0) {
+            Write-Error "windows_variants 为空——setup-matrix 的 outputs 声明或 gen 脚本有问题，拒绝静默空跑"
+            exit 1
+          }
+          $failed = @()
+          $THIS = '${{ matrix.variant }}'
+          foreach ($v in $variants) {
+            # matrix 已按变体切片，每个 job 只构建自己这一项；否则 N 个变体 × N 个 job 重复构建
+            if ($v.variant -ne $THIS) { continue }
+            Write-Host "============================================================"
+            Write-Host "===== 构建 $($v.variant)（artifact=$($v.artifact)）====="
+            $env:YY_SERVER_URL = $v.server_url
+            $env:YY_KEY = $v.key
+            $env:YY_APP_NAME = $v.app_name
+            # 从对应版本的脚本读取默认值（单一配置源，与原 Build Rust CDYLIB 逻辑一致）：
+            # 版本脚本覆盖值 > 基脚本默认值
+            $scriptFile = $v.script
+            if (-not $scriptFile) { $scriptFile = "build_light_pc_flutter.sh" }
+            $cfgVars = @("YY_SERVER_URL","YY_KEY","YY_MQTT_HOST","YY_MQTT_PORT","YY_MQTT_USER","YY_MQTT_PASS","YY_TERMINAL_URL","YY_SECRET_KEY")
+            $values = @{}
+            $baseScript = Get-Content "build_light_pc_flutter.sh" -Raw
+            foreach ($var in $cfgVars) {
+              $m = [regex]::Match($baseScript, [regex]::Escape($var) + '="\$\{' + [regex]::Escape($var) + ':-([^}]*)\}"')
+              if ($m.Success) { $values[$var] = $m.Groups[1].Value }
+            }
+            if ($scriptFile -ne "build_light_pc_flutter.sh" -and (Test-Path $scriptFile)) {
+              $verScript = Get-Content $scriptFile -Raw
+              foreach ($var in $cfgVars) {
+                $m1 = [regex]::Match($verScript, 'export ' + [regex]::Escape($var) + '="([^"]*)"')
+                $m2 = [regex]::Match($verScript, [regex]::Escape($var) + '="\$\{' + [regex]::Escape($var) + ':-([^}]*)\}"')
+                if ($m1.Success) { $values[$var] = $m1.Groups[1].Value }
+                elseif ($m2.Success) { $values[$var] = $m2.Groups[1].Value }
+              }
+            }
+            $cfgOk = $true
+            foreach ($var in $cfgVars) {
+              if ($values.ContainsKey($var)) {
+                Set-Item -Path "env:$var" -Value $values[$var]
+                Write-Host "从脚本读取 $var"
+              } else {
+                Write-Error "脚本中未找到 $var 默认值，请检查 build_light_pc_flutter.sh"
+                $cfgOk = $false
+              }
+            }
+            if (-not $cfgOk) { $failed += "$($v.variant):config"; continue }
+            $env:PC_LIGHT_VERSION = "${{ needs.bump-version.outputs.version }}"
+            # unix-file-copy-paste 是 unix-only，Windows 不启用（否则引入 unix 代码导致编译失败）
+            # D 盘仅约 14GB 临时盘，Rust target(GB 级) 会撑爆 → 输出到 C 盘
+          $env:CARGO_TARGET_DIR = "C:\cargo-target"
+          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Format-List | Out-String | Write-Host
+          cargo build --lib --release --features flutter,yy_light
+            if ($LASTEXITCODE -ne 0) { $failed += "$($v.variant):cargo"; continue }
+
+            Push-Location flutter
+            try {
+              flutter build windows --release --dart-define=YY_MODE=light
+              if ($LASTEXITCODE -ne 0) { $failed += "$($v.variant):flutter"; continue }
+            } finally {
+              Pop-Location
+            }
+
+            $BUNDLE = "flutter\build\windows\x64\runner\Release"
+            $NAME = $v.artifact
+            # 原来这里漏了赋值：$SFX 恒为空。改名后 artifact 只剩家族名，
+            # 不补这行两个变体会产出同名 zip，后一个覆盖前一个。
+            $SFX = $v.sfx
+            $VERSION = $env:PC_LIGHT_VERSION
+            $OUTPUT = "dist\$NAME-windows$SFX-x86_64-v$VERSION"
+            New-Item -ItemType Directory -Force -Path $OUTPUT
+            Copy-Item "$BUNDLE\*" "$OUTPUT\" -Recurse -Force
+            # 隐私模式必需：turn_on_privacy 检查 exe 同目录 WindowInjection.dll，缺失则报"请安装插件"
+            Copy-Item "WindowInjection.dll" "$OUTPUT\" -Force
+            # 升级脚本随包（停旧→备份→覆盖→启动）
+            Copy-Item ".ci\upgrade\upgrade-windows.ps1" "$OUTPUT\" -Force
+            Compress-Archive -Path "$OUTPUT\*" -DestinationPath "dist\$NAME-windows$SFX-x86_64-v$VERSION.zip" -Force
+            Write-Host "===== $($v.variant) 完成 ====="
+          }
+          if ($failed.Count -gt 0) {
+            echo "failed_variants=$($failed -join ',')" >> $env:GITHUB_ENV
+          }
+
+      - name: Upload Windows artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-windows${{ matrix.sfx }}-x86_64
+          path: dist/${{ matrix.artifact }}-windows${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.zip
+          if-no-files-found: warn
+
+      - name: Fail if any variant failed
+        if: always() && env.failed_variants != ''
+        run: |
+          Write-Host "以下变体构建失败（其余变体产物已上传）: $env:failed_variants"
+          exit 1
+
+  # ============================================================
+  # Job: 发布 GitHub Release
+  # ============================================================
+
+  build-control-linux:
+    name: ${{ matrix.job_name_linux || 'yy-control-linux' }}
+    if: needs.guard.outputs.should_build == 'true'
+    needs: [guard, bump-version, prepare-linux, setup-control-matrix]
+    runs-on: ubuntu-24.04
+    # 同 prepare-linux / build-light-linux：22.04 容器，产物基线必然 ≤ 2.34
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup-control-matrix.outputs.control_matrix) }}
+
+    steps:
+      - name: Restore apt cache（容器每轮都是全新镜像）
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/lib/apt/lists
+            /var/cache/apt/archives
+          key: apt-jammy-linux-pc-v1
+
+      - name: Bootstrap container（apt 索引 + sudo + ninja + binutils，官方镜像都没有）
+        run: |
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            sudo ca-certificates curl wget git file unzip zip xz-utils python3 perl ninja-build binutils
+          lsb_release -ds || cat /etc/os-release | grep PRETTY_NAME
+
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: /tmp/srcpkg
+
+      - name: Extract source（解密 + 解压）
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          [ -n "$ZIP_PWD" ] || { echo "ERROR: ZIP_PWD secret 未配置"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/srcpkg/src.tar.gz.enc -out /tmp/srcpkg/src.tar.gz -pass env:ZIP_PWD \
+            || { echo "ERROR: 源码包解密失败（ZIP_PWD 不匹配或包被截断）"; exit 1; }
+          tar xzf /tmp/srcpkg/src.tar.gz -C "$GITHUB_WORKSPACE"
+          test -f "$GITHUB_WORKSPACE/vcpkg.json" || { echo "ERROR: 源码包缺 vcpkg.json"; exit 1; }
+          test -d "$GITHUB_WORKSPACE/libs/hbb_common" || { echo "ERROR: 源码包缺 submodule"; exit 1; }
+
+      - name: Restore build env (linux-pc，来自 prepare-env-linux)
+        uses: actions/cache/restore@v4
+        with:
+          # 容器内 HOME=/github/home，必须写 ~ 才能和 prepare-linux 的缓存对上
+          key: build-env-linux-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            ~/.yy_rustdesk_env/vcpkg
+            ~/.yy_rustdesk_env/flutter
+            ~/.rustup
+          restore-keys: |
+            build-env-linux-pc-v5-
+
+      - name: Install system dependencies
+        run: |
+          # 22.04 只有 libclang-14；gcc-12 保留（口径与 prepare 一致）
+          # build-essential = make + gcc + libc-dev：本 job 会用 vcpkg 现编 ffmpeg
+          # （configure + make），裸 ubuntu 镜像没有 make，缺了必然失败
+          PKGS="build-essential pkg-config libgtk-3-dev libxdo-dev libva-dev \
+            libxcb-randr0-dev libpulse-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer1.0-dev libxfixes-dev libxtst-dev libxkbcommon-dev \
+            libpam0g-dev libsodium-dev nasm libclang-14-dev \
+            curl wget file imagemagick gcc-12 g++-12 cmake libunwind-dev \
+            autoconf automake libtool liblzma-dev libblkid-dev"
+          sudo apt-get install -y -qq $PKGS || {
+            echo "直接安装失败，更新索引后重试..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq $PKGS
+          }
+          # 不设 CC/CXX：22.04 默认 gcc-11，其头文件不含 __isoc23_*，无需绕
+          echo "gcc: $(gcc --version | head -1)"
+
+      - name: Verify vcpkg deps for hwcodec (ffmpeg + opus，prepare 已装好，缺失才补装)
+        run: |
+          # 判定标准与 prepare 一致（看文件），不跑 vcpkg 的 ABI 记账判断——
+          # 否则旧缓存 ABI 与当前工具链不符时会整包重编。
+          VCPKG_ROOT="$HOME/.yy_rustdesk_env/vcpkg"
+          INC="$VCPKG_ROOT/installed/x64-linux/include"
+          LIBD="$VCPKG_ROOT/installed/x64-linux/lib"
+          if [ -f "$INC/libavcodec/avcodec.h" ] && [ -f "$INC/opus/opus_multistream.h" ] \
+             && ls "$LIBD"/libavcodec* >/dev/null 2>&1; then
+            echo "vcpkg 依赖已由 prepare 提供（ffmpeg + opus），跳过安装"
+          else
+            echo "vcpkg 依赖缺失（缓存未命中），回退到安装..."
+            if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+              [ -d "$VCPKG_ROOT" ] || git clone --branch 2026.10.16 https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+              for i in 1 2 3; do
+                (cd "$VCPKG_ROOT" && ./bootstrap-vcpkg.sh -disableMetrics) && break
+                echo "bootstrap 失败（第 $i 次），30 秒后重试..."
+                rm -f "$VCPKG_ROOT/vcpkg"; sleep 30
+              done
+              [ -x "$VCPKG_ROOT/vcpkg" ] || { echo "ERROR: vcpkg bootstrap 失败"; exit 1; }
+            fi
+            set -o pipefail
+            # 先装 manifest 依赖（opus / vpx 等），再装 ffmpeg——缺 opus 会让 magnum-opus 编译失败
+            ( cd "$GITHUB_WORKSPACE" && "$VCPKG_ROOT/vcpkg" install --triplet x64-linux --keep-going \
+                --x-install-root="$VCPKG_ROOT/installed" ) 2>&1 | tail -10 || true
+            "$VCPKG_ROOT/vcpkg" install "ffmpeg[core]:x64-linux" --classic \
+              --overlay-ports="$GITHUB_WORKSPACE/res/vcpkg" \
+              --x-install-root="$VCPKG_ROOT/installed" 2>&1 | tee /tmp/ffmpeg.log | tail -20
+          fi
+          test -f "$INC/libavcodec/avcodec.h" || { echo "ERROR: ffmpeg 头缺失"; exit 1; }
+          test -f "$INC/opus/opus_multistream.h" || { echo "ERROR: opus 头缺失"; exit 1; }
+          ls "$LIBD"/libavcodec* >/dev/null 2>&1 || { echo "ERROR: libavcodec 缺失"; exit 1; }
+          echo "OK: ffmpeg + opus 就绪"
+
+      - name: Set VCPKG_ROOT + LIBCLANG_PATH
+        run: |
+          # hwcodec build.rs 直接 unwrap VCPKG_ROOT，缺失即 NotPresent panic；
+          # libclang 供 bindgen（debian 共享库在 /usr/lib/x86_64-linux-gnu）
+          echo "VCPKG_ROOT=$HOME/.yy_rustdesk_env/vcpkg" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          test -x "$HOME/.yy_rustdesk_env/vcpkg/vcpkg" && echo "vcpkg 就绪" || echo "WARN: vcpkg 不存在（缓存未命中）"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Fetch dependencies (for magnum-opus patching)
+        run: cargo fetch
+
+      - name: Fix magnum-opus build.rs (opus header path include both flat and subdir)
+        run: python3 scripts/fix-magnum-opus.py
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+
+      - name: Enable Linux desktop
+        run: flutter config --enable-linux-desktop
+
+      - name: Build Rust CDYLIB
+        run: |
+          cargo build --lib --release \
+            --features flutter,yy_control,unix-file-copy-paste,hwcodec
+        env:
+          YY_SERVER_URL: ${{ matrix.server_url }}
+          YY_KEY: ${{ matrix.key }}
+          YY_APP_NAME: ${{ matrix.app_name }}
+
+      - name: Verify GLIBC baseline (control)
+        # 旧版读 target/release/librustdesk.so（真实产物是 liblibrustdesk.so），
+        # 文件不存在 → 无输出 → 直接打印 OK，等于从上线起就没检查过。
+        run: |
+          set -euo pipefail
+          BASE=2.34
+          SO="target/release/liblibrustdesk.so"
+          test -f "$SO" || { echo "ERROR: cargo 产物不存在：$SO"; ls -la target/release/*.so 2>/dev/null || true; exit 1; }
+          MAX=$(objdump -T "$SO" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          echo "$SO: maxGLIBC=$MAX（基线 $BASE）"
+          if [ "$(printf '%s\n%s\n' "$MAX" "$BASE" | sort -V | tail -1)" != "$BASE" ]; then
+            echo "ERROR: maxGLIBC=$MAX 超过基线 $BASE —— 低于该基线的系统会拒绝加载"
+            objdump -T "$SO" | grep -E 'GLIBC_2\.(3[5-9]|[4-9][0-9])' || true
+            exit 1
+          fi
+          echo "OK: control 产物基线达标"
+
+      - name: Build Flutter Linux
+        run: |
+          cd flutter
+          flutter build linux --release --dart-define=YY_MODE=control
+        env:
+          # 22.04 默认 gcc-11，路径 11（原来是 24.04 的 12）
+          LIBRARY_PATH: /usr/lib/gcc/x86_64-linux-gnu/11
+
+      - name: Download appimagetool
+        run: |
+          curl -sL \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+
+      - name: Package AppImage
+        run: |
+          APPDIR=$(mktemp -d)
+          BUNDLE="flutter/build/linux/x64/release/bundle"
+          mkdir -p "$APPDIR/usr/lib/yy_control"
+          cp -r "$BUNDLE"/* "$APPDIR/usr/lib/yy_control/"
+
+          mkdir -p "$APPDIR/usr/lib/x86_64-linux-gnu"
+          for lib in \
+            libgtk-3.so.0 libgdk-3.so.0 libglib-2.0.so.0 libgobject-2.0.so.0 \
+            libgio-2.0.so.0 libcairo.so.2 libcairo-gobject.so.2 libgdk_pixbuf-2.0.so.0 \
+            libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 \
+            libepoxy.so.0 libpng16.so.16 libjpeg.so.8 libexpat.so.1 \
+            libX11.so.6 libXfixes.so.3 libxcb.so.1 libxcb-shm.so.0 \
+            libxcb-randr.so.0 libxcb-xfixes.so.0 libxcb-shape.so.0 \
+            libXdamage.so.1 libXcomposite.so.1 libXrender.so.1 \
+            libXext.so.6 libXcursor.so.1 libXi.so.6 libXtst.so.6 \
+            libXrandr.so.2 libXinerama.so.1 libxkbcommon.so.0 \
+            libstdc++.so.6 libm.so.6 libgcc_s.so.1 \
+            libpcre2-8.so.0 libffi.so.8 libpixman-1.so.0 \
+            libuuid.so.1 libbz2.so.1.0 libEGL.so.1 libGL.so.1 \
+            libdrm.so.2 libgbm.so.1 \
+            libwayland-client.so.0 libwayland-cursor.so.0 \
+            libwayland-egl.so.1 libwayland-server.so.0 \
+            libgstreamer-1.0.so.0 libgstvideo-1.0.so.0 libgstbase-1.0.so.0 \
+            libgstpbutils-1.0.so.0 libgstaudio-1.0.so.0 libgsttag-1.0.so.0 \
+            libgmodule-2.0.so.0 libgstapp-1.0.so.0 libgstriff-1.0.so.0 \
+            liborc-0.4.so.0; do
+            cp -L "/lib/x86_64-linux-gnu/$lib" "$APPDIR/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+            cp -L "/usr/lib/x86_64-linux-gnu/$lib" "$APPDIR/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+          done
+
+          cat > "$APPDIR/AppRun" << 'EOSCRIPT'
+          #!/bin/bash
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$HERE/usr/lib/yy_control/lib:$HERE/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
+          exec "$HERE/usr/lib/yy_control/rustdesk" "$@"
+          EOSCRIPT
+          chmod +x "$APPDIR/AppRun"
+          cat > "$APPDIR/yy_control.desktop" << 'EODESK'
+          [Desktop Entry]
+          Name=YY Control
+          Comment=Remote Desktop Client
+          Exec=yy_control
+          Icon=yy_control
+          Type=Application
+          Categories=Network;
+          Terminal=false
+          EODESK
+          convert -size 256x256 xc:transparent -fill "#4A90D9" \
+            -draw "circle 128,128 128,20" "$APPDIR/yy_control.png" || true
+
+          mkdir -p dist
+          APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool \
+            "$APPDIR" "dist/${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.AppImage"
+
+      - name: Verify GLIBC baseline (AppImage，验真正打包进去的那份)
+        run: |
+          set -euo pipefail
+          BASE=2.34
+          APP="dist/${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.AppImage"
+          test -f "$APP" || { echo "ERROR: AppImage 未生成：$APP"; ls -la dist/; exit 1; }
+          chmod +x "$APP"
+          rm -rf /tmp/aiex && mkdir -p /tmp/aiex
+          ABS="$(readlink -f "$APP")"
+          ( cd /tmp/aiex && "$ABS" --appimage-extract >/dev/null )
+          SO=$(find /tmp/aiex/squashfs-root -name librustdesk.so | head -1)
+          [ -n "$SO" ] || { echo "ERROR: AppImage 内没有 librustdesk.so"; find /tmp/aiex/squashfs-root -name '*.so' | head -20; exit 1; }
+          MAX=$(objdump -T "$SO" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          echo "AppImage/librustdesk.so: maxGLIBC=$MAX（基线 $BASE）"
+          if [ "$(printf '%s\n%s\n' "$MAX" "$BASE" | sort -V | tail -1)" != "$BASE" ]; then
+            echo "ERROR: AppImage maxGLIBC=$MAX 超过基线 $BASE"
+            objdump -T "$SO" | grep -E 'GLIBC_2\.(3[5-9]|[4-9][0-9])' || true
+            exit 1
+          fi
+          echo "OK: control AppImage 基线达标"
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64
+          path: dist/${{ matrix.artifact }}-linux${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.AppImage
+
+  # ============================================================
+  # Windows — exe bundle
+  # 依赖 vcpkg 安装原生库
+  # 矩阵：标准版 yy_control + 各版本脚本，产物按变体命名
+  # ============================================================
+
+  build-control-windows:
+    name: ${{ matrix.job_name_windows || 'yy-control-windows' }}
+    if: needs.guard.outputs.should_build == 'true'
+    needs: [guard, bump-version, prepare-windows, setup-control-matrix]
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup-control-matrix.outputs.control_matrix) }}
+
+    steps:
+      - name: Download source (artifact from bump-version，免跨境 clone)
+        uses: actions/download-artifact@v4
+        with:
+          name: src-${{ needs.bump-version.outputs.version }}
+          path: C:\srcpkg
+
+      - name: Extract source（解密 + 解压）
+        shell: pwsh
+        env:
+          ZIP_PWD: ${{ secrets.ZIP_PWD }}
+        run: |
+          if (-not $env:ZIP_PWD) { throw "ZIP_PWD secret 未配置" }
+          $ossl = "openssl"
+          if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+            $cand = "C:\Program Files\OpenSSL-Win64\bin\openssl.exe"
+            if (Test-Path $cand) { $ossl = $cand } else { throw "runner 上找不到 openssl（PATH 与默认安装路径都没有）" }
+          }
+          & $ossl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in C:\srcpkg\src.tar.gz.enc -out C:\srcpkg\src.tar.gz -pass "env:ZIP_PWD"
+          if ($LASTEXITCODE -ne 0) { throw "源码包解密失败（ZIP_PWD 不匹配或包被截断）" }
+          tar -xzf C:\srcpkg\src.tar.gz -C $env:GITHUB_WORKSPACE
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\vcpkg.json")) { Write-Host "ERROR: 源码包缺 vcpkg.json"; exit 1 }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\libs\hbb_common")) { Write-Host "ERROR: 源码包缺 submodule"; exit 1 }
+
+      - name: Install LLVM (for bindgen)
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            choco install llvm -y --no-progress
+          } else {
+            Write-Host "LLVM already installed"
+          }
+        shell: pwsh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fetch dependencies (for magnum-opus patching)
+        run: cargo fetch
+
+      - name: Fix magnum-opus build.rs (opus header path include both flat and subdir)
+        run: python3 scripts/fix-magnum-opus.py
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+
+      - name: Restore windows env cache (build-env-windows-pc，来自 prepare)
+        uses: actions/cache/restore@v4
+        with:
+          key: build-env-windows-pc-v5-${{ needs.bump-version.outputs.dep_hash }}
+          path: |
+            C:\vcpkg\installed
+          restore-keys: |
+            build-env-windows-pc-v5-
+      - name: Verify vcpkg deps for hwcodec (prepare 已装好，缺失才补装)
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { "C:\vcpkg" }
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
+            $cmd = Get-Command vcpkg -ErrorAction SilentlyContinue
+            if ($cmd) { $vcpkgRoot = Split-Path $cmd.Source; Write-Host "vcpkg: $vcpkgRoot" }
+          }
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) { Write-Host "ERROR: vcpkg.exe 不存在"; exit 1 }
+          $env:VCPKG_DOWNLOADS = "$vcpkgRoot\downloads"
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+          $inc = "$vcpkgRoot\installed\x64-windows-static\include"
+          $lib = "$vcpkgRoot\installed\x64-windows-static\lib"
+          if ((Test-Path "$lib\avcodec.lib") -and (Test-Path "$inc\opus\opus_multistream.h")) {
+            Write-Host "vcpkg 依赖已由 prepare 提供（opus + ffmpeg），跳过安装"
+          } else {
+            Write-Host "vcpkg 依赖缺失（缓存未命中），回退到安装..."
+            Set-Location $env:GITHUB_WORKSPACE
+            & "$vcpkgRoot\vcpkg" install --triplet x64-windows-static --keep-going `
+              --x-install-root="$vcpkgRoot\installed" 2>&1
+            & "$vcpkgRoot\vcpkg" install "ffmpeg[core]:x64-windows-static" --classic `
+              --overlay-ports="$env:GITHUB_WORKSPACE\res\vcpkg" `
+              --x-install-root="$vcpkgRoot\installed" 2>&1 | Select-Object -Last 20
+          }
+          if (-not (Test-Path "$lib\avcodec.lib")) { Write-Host "ERROR: ffmpeg avcodec.lib missing"; exit 1 }
+          if (-not (Test-Path "$inc\opus\opus_multistream.h")) { Write-Host "ERROR: opus header missing"; exit 1 }
+          Write-Host "OK: opus + ffmpeg 就绪"
+
+      - name: Set VCPKG_ROOT for cargo（hwcodec/magnum-opus build.rs 直接读该变量）
+        run: |
+          echo "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
+          echo "VCPKG_ROOT=C:\vcpkg"
+
+      - name: Set Rust env vars for vcpkg
+        run: |
+          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> $env:GITHUB_ENV
+
+      - name: Build Rust CDYLIB
+        run: |
+          # D 盘仅约 14GB 临时盘，Rust target(GB 级) 会撑爆 → 输出到 C 盘
+          $env:CARGO_TARGET_DIR = "C:\cargo-target"
+          # 必须导出到后续 step：flutter/windows/CMakeLists.txt 靠 $ENV{CARGO_TARGET_DIR}
+          # 拼 librustdesk.dll 的 install 源路径。只写 $env: 是本 step 局部变量，
+          # 下一个 step（flutter build）里 CMake configure 读不到，就会拼成
+          # flutter\target\release\librustdesk.dll —— 文件不存在 → INSTALL 失败。
+          echo "CARGO_TARGET_DIR=C:\cargo-target" >> $env:GITHUB_ENV
+          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Format-List | Out-String | Write-Host
+          cargo build --lib --release `
+            --features flutter,yy_control,hwcodec
+          if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: cargo build 失败"; exit 1 }
+          if (-not (Test-Path "C:\cargo-target\release\librustdesk.dll")) {
+            Write-Host "ERROR: 未生成 C:\cargo-target\release\librustdesk.dll"
+            Get-ChildItem "C:\cargo-target\release" -Filter *.dll -ErrorAction SilentlyContinue |
+              Select-Object Name,Length | Format-Table -AutoSize | Out-String | Write-Host
+            exit 1
+          }
+        env:
+          YY_SERVER_URL: ${{ matrix.server_url }}
+          YY_KEY: ${{ matrix.key }}
+          YY_APP_NAME: ${{ matrix.app_name }}
+
+      - name: Redirect flutter build to C:（D 盘仅 14GB，避免 INSTALL 写满报 MSB3073）
+        shell: pwsh
+        run: |
+          Get-PSDrive C,D -ErrorAction SilentlyContinue |
+            Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} |
+            Format-Table -AutoSize | Out-String | Write-Host
+          New-Item -ItemType Directory -Force -Path C:\flutter-build | Out-Null
+          New-Item -ItemType Directory -Force -Path C:\temp | Out-Null
+          echo "TEMP=C:\temp" >> $env:GITHUB_ENV
+          echo "TMP=C:\temp" >> $env:GITHUB_ENV
+          $b = Join-Path $env:GITHUB_WORKSPACE "flutter\build"
+          if (Test-Path $b) { Remove-Item $b -Recurse -Force -ErrorAction SilentlyContinue }
+          cmd /c mklink /J "$b" C:\flutter-build | Out-Null
+          if (-not (Test-Path $b)) { Write-Host "ERROR: junction 创建失败"; exit 1 }
+          Write-Host "flutter\build -> C:\flutter-build（D 盘压力已卸载）"
+
+      - name: Build Flutter Windows
+        shell: pwsh
+        run: |
+          # 双保险：CMake configure 阶段读 ENV{CARGO_TARGET_DIR} 拼 librustdesk.dll
+          $env:CARGO_TARGET_DIR = "C:\cargo-target"
+          cd flutter
+          flutter build windows --release --dart-define=YY_MODE=control
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+
+          # 失败诊断：MSBuild 的 MSB3073 会吞掉 cmake_install 的真实错误，
+          # 这里区分「编译失败」与「INSTALL 复制失败」，后者直接重试一次
+          Write-Host "=== flutter build 失败（退出码 $LASTEXITCODE），开始诊断 ==="
+          Write-Host "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR"
+          Get-PSDrive C,D -ErrorAction SilentlyContinue |
+            Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} |
+            Format-Table -AutoSize | Out-String | Write-Host
+          $bdir = "$env:GITHUB_WORKSPACE\flutter\build"
+          $bi = Get-Item $bdir -Force -ErrorAction SilentlyContinue
+          Write-Host "flutter\build 类型: LinkType=$($bi.LinkType) Target=$($bi.Target)"
+          $x = "$env:GITHUB_WORKSPACE\flutter\build\windows\x64"
+          Write-Host "--- Release 目录现状 ---"
+          if (Test-Path "$x\runner\Release") {
+            Get-ChildItem "$x\runner\Release" | Select-Object Name,Length | Format-Table -AutoSize | Out-String | Write-Host
+          } else { Write-Host "runner\Release 不存在" }
+
+          # 注意：BINARY_NAME = rustdesk，主程序叫 rustdesk.exe，不是 runner.exe
+          # （之前判 runner.exe 永远为假，把所有 INSTALL 失败都误报成"编译阶段失败"）
+          if (Test-Path "$x\runner\Release\rustdesk.exe") {
+            Write-Host "--- 主程序已生成 → 失败在 INSTALL 复制阶段 ---"
+            $src = Join-Path $env:CARGO_TARGET_DIR "release\librustdesk.dll"
+            Write-Host "install 源路径: $src  存在=$(Test-Path $src)"
+            Get-ChildItem (Split-Path $src -Parent) -Filter *.dll -ErrorAction SilentlyContinue |
+              Select-Object Name,Length | Format-Table -AutoSize | Out-String | Write-Host
+            if (-not (Test-Path "$x\runner\Release\librustdesk.dll")) {
+              Write-Host "缺 librustdesk.dll → 重新 configure + build（路径变量问题）"
+              Push-Location "$env:GITHUB_WORKSPACE\flutter"
+              try {
+                flutter build windows --release --dart-define=YY_MODE=control
+                if ($LASTEXITCODE -eq 0) { Write-Host "重跑构建成功"; exit 0 }
+              } finally { Pop-Location }
+            }
+            $cmake = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+            if (-not (Test-Path $cmake)) {
+              $cmake = (Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            }
+            Push-Location $x
+            & $cmake -DBUILD_TYPE=Release -P cmake_install.cmake 2>&1 | Out-String | Write-Host
+            $ir = $LASTEXITCODE
+            Pop-Location
+            if ($ir -eq 0) { Write-Host "INSTALL 重试成功（首次为瞬时失败）"; exit 0 }
+            Write-Host "ERROR: cmake install 重试仍失败（退出码 $ir），真实错误见上方输出"
+            exit 1
+          }
+
+          Write-Host "--- 主程序不存在 → 编译阶段失败，dump CMake 日志 ---"
+          Get-ChildItem "$x\CMakeFiles" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like '*.log' -or $_.Name -eq 'CMakeConfigureLog.yaml' } |
+            Select-Object -First 3 | ForEach-Object {
+              Write-Host "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 | Out-String | Write-Host
+            }
+          exit 1
+
+      - name: Package Windows bundle
+        run: |
+          $BUNDLE = "flutter\build\windows\x64\runner\Release"
+          $NAME = "${{ matrix.artifact }}"
+          $SFX = "${{ matrix.sfx }}"
+          $VERSION = "${{ needs.bump-version.outputs.version }}"
+          # 目录与 zip 名都必须带变体段，否则标准版与 yutomat 产出同一文件名互相覆盖
+          $OUTPUT = "dist\$NAME-windows$SFX-x86_64-v$VERSION"
+          New-Item -ItemType Directory -Force -Path $OUTPUT
+          Copy-Item "$BUNDLE\*" "$OUTPUT\" -Recurse -Force
+          Compress-Archive -Path "$OUTPUT\*" -DestinationPath "dist\$NAME-windows$SFX-x86_64-v$VERSION.zip" -Force
+          Get-ChildItem dist\*.zip | Select-Object Name,Length | Format-Table -AutoSize | Out-String | Write-Host
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-windows${{ matrix.sfx }}-x86_64
+          path: dist/${{ matrix.artifact }}-windows${{ matrix.sfx }}-x86_64-v${{ needs.bump-version.outputs.version }}.zip
+
+  # ============================================================
+  # Job: 发布 GitHub Release（合并所有变体产物）
+  # 打 release-* 标签时，把 Linux AppImage + Windows zip 发布到
+  # 对应 tag 的 GitHub Release。
+  # ============================================================
+
+  release:
+    if: needs.guard.outputs.should_build == 'true'
+    name: Unified Release
+    needs: [guard, bump-version, build-android, build-light-linux, build-light-windows, build-control-linux, build-control-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Gate 1 — 产物命名必须全家族统一
+        # 规则：{家族}-{平台}{-变体}[-{架构}]-v{版本}.{扩展名}
+        # 家族只有 yy-desk / yy-control；平台必须在变体之前（OTA 靠 yy-desk-{plat}- 判自身）
+        run: |
+          set -euo pipefail
+          echo "=== dist/ 实际内容 ==="
+          ls -la dist/
+          RE='^yy-(desk|control)-(linux|windows|apk)(-yutomat)?(-x86_64)?-v[0-9]+\.[0-9]+\.[0-9]+\.(tar\.gz|zip|AppImage|apk)$'
+          BAD=0
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f")
+            if ! printf '%s' "$n" | grep -Eq "$RE"; then
+              echo "ERROR: 产物名不合规: $n"
+              BAD=1
+            fi
+            case "$n" in
+              yy-light-*|*yy_light*) echo "ERROR: 残留旧家族名: $n"; BAD=1 ;;
+            esac
+          done
+          [ "$BAD" = "0" ] || { echo "命名门禁未通过，拒绝发布"; exit 1; }
+          echo "OK: 全部产物命名合规"
+
+      - name: Gate 2 — 解压最终产物复验 GLIBC 基线
+        # 验的是要发出去的字节，不是构建目录里的中间文件
+        run: |
+          set -euo pipefail
+          BASE=2.34
+          CHECKED=0
+          # 只验 Linux tar.gz；Windows zip 是 PE，不涉及 glibc 版本节点
+          for f in dist/*.tar.gz; do
+            [ -f "$f" ] || continue
+            d=$(mktemp -d)
+            tar xzf "$f" -C "$d"
+            so=$(find "$d" -name librustdesk.so | head -1)
+            if [ -z "$so" ]; then
+              echo "ERROR: $(basename "$f") 内没有 librustdesk.so"
+              find "$d" -maxdepth 3 -type f | head -20
+              rm -rf "$d"; exit 1
+            fi
+            MAX=$(objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            echo "$(basename "$f"): maxGLIBC=$MAX"
+            if [ "$(printf '%s\n%s\n' "$MAX" "$BASE" | sort -V | tail -1)" != "$BASE" ]; then
+              echo "ERROR: $(basename "$f") maxGLIBC=$MAX 超过基线 $BASE"
+              rm -rf "$d"; exit 1
+            fi
+            rm -rf "$d"
+            CHECKED=$((CHECKED+1))
+          done
+          echo "OK: $CHECKED 个压缩包全部 ≤ $BASE"
+
+      - name: Create unified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bump-version.outputs.version }}
+        run: |
+          echo "=== 统一发布：全部构建成功，版本 $VERSION ==="
+          ls -la dist/
+          case "$VERSION" in
+            *.*.*) ;;
+            *) echo "ERROR: 版本号不是 X.Y.Z：$VERSION"; exit 1 ;;
+          esac
+          # tag 与发布脚本使用的 v{版本} 一致，不再自行拼 release- 前缀
+          TAG="v$VERSION"
+          REPO="${{ github.repository }}"
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/* --repo "$REPO" --title "yyDesk $VERSION" --notes "统一构建产物：APK + light + control（3 变体 × 3 平台）"
+          else
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          fi
