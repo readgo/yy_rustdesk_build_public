@@ -1086,7 +1086,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             sudo ca-certificates curl wget git file unzip zip xz-utils python3 perl jq \
             ninja-build binutils build-essential pkg-config \
-            libclang-14-dev gcc-12 g++-12 \
+            libclang-14-dev clang gcc-12 g++-12 \
             libgtk-3-dev libxdo-dev libva-dev libxcb-randr0-dev libpulse-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libxfixes-dev libxtst-dev libxkbcommon-dev libpam0g-dev libsodium-dev \
@@ -1164,11 +1164,6 @@ jobs:
           # 注意不能在 env 里写 matrix.variant == 'yy_light' && secrets... || ''：
           # env 优先级高于 GITHUB_ENV，变体会被空串覆盖 → 退回脚本兜底的官方服务器。
           YY_APP_NAME: ${{ matrix.app_name }}
-          # 环境里 CC 被注入成 clang，但容器只装了 libclang-14-dev（bindgen 用），
-          # 没有 clang 可执行文件 → flutter build linux 的 CMake 报
-          # "Could not find compiler set in environment variable CC: clang"
-          CC: gcc-12
-          CXX: g++-12
           # MQTT / terminal-url / secret-key 不传：脚本默认值与 APK 正式版一致
           # (服务器地址 / MQTT 用户 / 终端上报地址，见私有仓脚本默认值)
           # 显式传空会覆盖脚本默认值，导致产物无上报配置
@@ -1605,9 +1600,9 @@ jobs:
           PKGS="build-essential pkg-config libgtk-3-dev libxdo-dev libva-dev \
             libxcb-randr0-dev libpulse-dev libgstreamer-plugins-base1.0-dev \
             libgstreamer1.0-dev libxfixes-dev libxtst-dev libxkbcommon-dev \
-            libpam0g-dev libsodium-dev nasm libclang-14-dev \
+            libpam0g-dev libsodium-dev nasm libclang-14-dev clang \
             curl wget file imagemagick gcc-12 g++-12 cmake libunwind-dev \
-            autoconf automake libtool liblzma-dev libblkid-dev"
+            autoconf automake libtool liblzma-dev libblkid-dev libssl-dev"
           sudo apt-get install -y -qq $PKGS || {
             echo "直接安装失败，更新索引后重试..."
             sudo apt-get update -qq
@@ -1707,9 +1702,6 @@ jobs:
         env:
           # 凭据由上面 Resolve step 写入 GITHUB_ENV，这里不重复注入
           YY_APP_NAME: ${{ matrix.app_name }}
-          # 环境里的 CC=clang 指向不存在的编译器，cc crate 会拿它去链接 → 显式钉回 gcc
-          CC: gcc-11
-          CXX: g++-11
 
       - name: Verify GLIBC baseline (control)
         # 旧版读 target/release/librustdesk.so（真实产物是 liblibrustdesk.so），
@@ -1735,9 +1727,6 @@ jobs:
         env:
           # 22.04 默认 gcc-11，路径 11（原来是 24.04 的 12）
           LIBRARY_PATH: /usr/lib/gcc/x86_64-linux-gnu/11
-          # 同上：环境里的 CC=clang 指向不存在的编译器，显式钉回 gcc
-          CC: gcc-11
-          CXX: g++-11
 
       - name: Download appimagetool
         run: |
