@@ -1231,7 +1231,10 @@ jobs:
             -C dist "$NAME-flutter-linux-x86_64"
           echo "=== tar.gz 产物（解压后目录名带版本）==="
           ls -la "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz"
-          tar tzf "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz" | head -5
+          # 只取前 5 行做结构预览；run 默认 shell 带 -o pipefail，
+          # head 提前关管道会让 tar 吃 SIGPIPE（exit 141）把整个 step 判红，
+          # 而包其实已经打好了 —— 必须吞掉这个退出码
+          tar tzf "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz" | head -5 || true
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -1697,8 +1700,20 @@ jobs:
 
       - name: Build Rust CDYLIB
         run: |
-          cargo build --lib --release \
-            --features flutter,yy_control,unix-file-copy-paste,hwcodec
+          # hwcodec → ffmpeg 静态库会调用 hypot；glibc 2.35 给 hypot 新增了符号版本，
+          # 链接器默认挑 2.35 → 产物超过 2.34 基线，老系统 dlopen 失败（OTA 假成功）。
+          # 用 --wrap + .symver 把引用钉回 GLIBC_2.2.5：同一个函数，只是实现版本不同。
+          # 本地已验证：objdump 显示 (GLIBC_2.2.5) hypot，且计算结果正确。
+          printf '%s\n' \
+            'extern double __real_hypot(double, double);' \
+            '__asm__(".symver __real_hypot,hypot@GLIBC_2.2.5");' \
+            'double __wrap_hypot(double x, double y) { return __real_hypot(x, y); }' \
+            > /tmp/hypot_shim.c
+          gcc -O2 -c /tmp/hypot_shim.c -o /tmp/hypot_shim.o
+          # 用 cargo rustc（不是 build）让 link-arg 只作用于最终 crate，不污染 build script
+          cargo rustc --lib --release \
+            --features flutter,yy_control,unix-file-copy-paste,hwcodec -- \
+            -C link-arg=/tmp/hypot_shim.o -C link-arg=-Wl,--wrap=hypot
         env:
           # 凭据由上面 Resolve step 写入 GITHUB_ENV，这里不重复注入
           YY_APP_NAME: ${{ matrix.app_name }}
