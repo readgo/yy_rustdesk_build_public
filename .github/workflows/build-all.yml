@@ -1224,6 +1224,11 @@ jobs:
           # 升级脚本随包（停旧→备份→覆盖→启动）
           cp .ci/upgrade/upgrade-linux.sh "$BUNDLE/upgrade-linux.sh"
           chmod +x "$BUNDLE/upgrade-linux.sh"
+          # ★ 第三方程序约定（与 yy-printer 等包一致）：根目录 run.conf 第一行 =
+          #   主程序相对路径。旧版 yy-light 不认 yy-desk 为自更新对象，会走第三方
+          #   分支解压到 ~/.yy_light/apps/<pkg>/ 并按此行启动 —— 这就是"老客户端
+          #   把 yy-desk 当第三方应用装起来"的入口，起后由 yy-desk 自我归位。
+          printf 'yy-desk\n' > "$BUNDLE/run.conf"
           # 包内一层版本目录（yy-desk-linux-x86_64-v<版本>/）：mgmt OTA 的 flatten
           # 与版本目录模型依赖此结构，不能改成固定目录名
           tar czf "dist/$NAME-linux${SFX}-x86_64-v$VERSION.tar.gz" \
@@ -1508,6 +1513,12 @@ jobs:
             Copy-Item "WindowInjection.dll" "$OUTPUT\" -Force
             # 升级脚本随包（停旧→备份→覆盖→启动）
             Copy-Item ".ci\upgrade\upgrade-windows.ps1" "$OUTPUT\" -Force
+            # ★ 第三方程序约定（与 yy-printer 等包一致）：根目录 run.conf 第一行 =
+            #   主程序相对路径。旧版 yy-light 不认 yy-desk 为自更新对象，会走第三方
+            #   分支解压到 %APPDATA%\yy_light\apps\<pkg>\ 并按此行启动 rustdesk.exe
+            #   —— 起后由 yy-desk 自我归位到 %USERPROFILE%\yy-desk\current 并替换旧进程。
+            #   ASCII 编码：无 BOM，老客户端按 UTF-8/ANSI 逐行读都能取到第一行。
+            Set-Content -Path "$OUTPUT\run.conf" -Value "rustdesk.exe" -Encoding ASCII
             Compress-Archive -Path "$OUTPUT\*" -DestinationPath "dist\$NAME-windows$SFX-x86_64-v$VERSION.zip" -Force
             Write-Host "===== $($v.variant) 完成 ====="
           }
@@ -1757,35 +1768,20 @@ jobs:
           mkdir -p "$APPDIR/usr/lib/yy_control"
           cp -r "$BUNDLE"/* "$APPDIR/usr/lib/yy_control/"
 
-          mkdir -p "$APPDIR/usr/lib/x86_64-linux-gnu"
-          for lib in \
-            libgtk-3.so.0 libgdk-3.so.0 libglib-2.0.so.0 libgobject-2.0.so.0 \
-            libgio-2.0.so.0 libcairo.so.2 libcairo-gobject.so.2 libgdk_pixbuf-2.0.so.0 \
-            libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 \
-            libepoxy.so.0 libpng16.so.16 libjpeg.so.8 libexpat.so.1 \
-            libX11.so.6 libXfixes.so.3 libxcb.so.1 libxcb-shm.so.0 \
-            libxcb-randr.so.0 libxcb-xfixes.so.0 libxcb-shape.so.0 \
-            libXdamage.so.1 libXcomposite.so.1 libXrender.so.1 \
-            libXext.so.6 libXcursor.so.1 libXi.so.6 libXtst.so.6 \
-            libXrandr.so.2 libXinerama.so.1 libxkbcommon.so.0 \
-            libstdc++.so.6 libm.so.6 libgcc_s.so.1 \
-            libpcre2-8.so.0 libffi.so.8 libpixman-1.so.0 \
-            libuuid.so.1 libbz2.so.1.0 libEGL.so.1 libGL.so.1 \
-            libdrm.so.2 libgbm.so.1 \
-            libwayland-client.so.0 libwayland-cursor.so.0 \
-            libwayland-egl.so.1 libwayland-server.so.0 \
-            libgstreamer-1.0.so.0 libgstvideo-1.0.so.0 libgstbase-1.0.so.0 \
-            libgstpbutils-1.0.so.0 libgstaudio-1.0.so.0 libgsttag-1.0.so.0 \
-            libgmodule-2.0.so.0 libgstapp-1.0.so.0 libgstriff-1.0.so.0 \
-            liborc-0.4.so.0; do
-            cp -L "/lib/x86_64-linux-gnu/$lib" "$APPDIR/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
-            cp -L "/usr/lib/x86_64-linux-gnu/$lib" "$APPDIR/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
-          done
+          # ★ 不打包任何系统 GUI / 图形栈库（glib/gtk/pango/libGL/libdrm/libgbm…）。
+          #   宿主的 libpango-1.0.so.0 会要求更新的 glib（g_once_init_leave_pointer
+          #   是 glib 2.80 才加的符号），而包内 glib 是构建机的旧版；一旦把包内库
+          #   目录放进 LD_LIBRARY_PATH，宿主 pango 就会先解析到旧 glib →
+          #   "undefined symbol: g_once_init_leave_pointer"，进程起不来
+          #   （v3.0.130~132 在 Deepin/Ubuntu 实测复现）。
+          #   只保留 Flutter bundle 自带的 lib/；GTK/GL/驱动一律用宿主自己的，
+          #   保证整条图形栈版本一致。AppImage 的定位是"免编译、不折腾依赖版本"，
+          #   不是"自带一套桌面环境"。
 
           cat > "$APPDIR/AppRun" << 'EOSCRIPT'
           #!/bin/bash
           HERE="$(dirname "$(readlink -f "$0")")"
-          export LD_LIBRARY_PATH="$HERE/usr/lib/yy_control/lib:$HERE/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
+          export LD_LIBRARY_PATH="$HERE/usr/lib/yy_control/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           exec "$HERE/usr/lib/yy_control/rustdesk" "$@"
           EOSCRIPT
           chmod +x "$APPDIR/AppRun"
