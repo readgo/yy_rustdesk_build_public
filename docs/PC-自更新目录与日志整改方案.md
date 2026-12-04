@@ -1,6 +1,7 @@
 # PC 自更新目录与日志路径整改方案
 
-> 状态：方案定稿，代码未改动。
+> 状态：已实施（代码改动在 yy_rustdesk `src/ota_install_pc.rs`、`src/ipc.rs`、
+> `src/platform/windows.rs`、`libs/hbb_common/src/config.rs`）。
 > 适用：yy-desk / yy-control 的 Windows zip 绿色版、Linux tar.gz 目录版。
 > 不在范围：Android APK、Linux AppImage（AppImage 原地覆盖，无路径漂移）。
 
@@ -214,19 +215,23 @@ netsh advfirewall firewall add rule name="yy_desk_pc" dir=in action=allow progra
 
 | 文件 | 位置 | 改动 |
 |---|---|---|
-| `libs/hbb_common/src/config.rs` | `log_path()`（约 785–810） | 新增 `portable_base()`，Windows/Linux 优先 `<base>/logs`，失败回退 |
-| `src/ota_install_pc.rs` | `self_update_base_dir()` 597 | 识别 `current` 目录名 |
-| `src/ota_install_pc.rs` | `pc_install_dir_self()` 320 | 目标固定 `<base>/current`，不再调用 `unique_dir` |
-| `src/ota_install_pc.rs` | `relaunch_in_dir()` 941 | Windows vbs 改为「归档 + 上位 + 回滚」，延迟 5s，UTF-16 写入 |
-| `src/ota_install_pc.rs` | `cleanup_stale_self_dirs()` 714 | 显式保留 `current` / `previous` / `logs` |
-| `src/ipc.rs` | `new_listener()` 430 | Windows 访问被拒重试 6 秒 |
-| `src/platform/windows.rs` | `register_firewall_rule()` 1986 | 规则名固定、清理旧名、打印 stdout |
+| `libs/hbb_common/src/config.rs` | 新增 `portable_install_base()` / `is_version_dir_name()`；`log_path()` 两平台分支 | 优先 `<base>/logs`，建目录失败或不满足「在 home 下 + 目录名为 current/版本目录」时回退原路径 |
+| `src/ota_install_pc.rs` | 新增常量 `CURRENT_DIR` / `PREVIOUS_DIR` / `LOGS_DIR` | 目录名单一来源 |
+| `src/ota_install_pc.rs` | `self_update_base_dir()` | 识别 `current` 目录名；版本目录识别兼容 `-N` 序号尾巴（`…-v3.0.130-1`） |
+| `src/ota_install_pc.rs` | `pc_install_dir_self()` | 目标固定 `<base>/current`，不再调 `unique_dir`；Linux 内直接 rename 切换 + 失败回滚；Windows 只备好 staging 交 vbs |
+| `src/ota_install_pc.rs` | 新增 `self_exe_in()` | 按「当前进程名 → yy-desk / yy_light / rustdesk / yy_control」定位新包主程序，兼容改名 |
+| `src/ota_install_pc.rs` | `relaunch_in_dir()` | 参数改为 (`base`, `staging`, `exe_name`)；Windows 写 UTF-16LE vbs + schtasks，延迟 5s；Linux spawn `current/<exe>` |
+| `src/ota_install_pc.rs` | 新增 `windows_handover_vbs()` / `write_utf16le()` | vbs 做「归档 → 上位 → 回滚 → 启动」，过程写 `.update\handover.log` |
+| `src/ota_install_pc.rs` | `cleanup_stale_self_dirs()` | 去掉 `keep_target` 参数；显式保留 `current` / `previous` / `logs` / `.update` |
+| `src/ipc.rs` | `new_listener()` | Windows 上 `os error 5` 等访问被拒错误重试 12 次 × 500ms |
+| `src/platform/windows.rs` | `register_firewall_rule()` | 规则名固定 `yy_desk_pc`、清历史名 `yy_light_<app_name>`、失败时打印 stdout+stderr 并给出放行命令 |
 
 运行时行为变化：
 
 - 更新后安装路径不再带版本号，固定为 `<base>/current`；
 - 日志目录变为 `<base>/logs`；
-- 首次更新后，旧的按版本命名的同族目录会在下一次更新时被清理（`current` / `previous` 之外）。
+- 首次更新后，旧的按版本命名的同族目录会在下一次更新时被清理（`current` / `previous` 之外）；
+- Windows 每次交接的成败与原因追加在 `<base>\.update\handover.log`。
 
 ---
 
